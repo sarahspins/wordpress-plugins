@@ -8,7 +8,7 @@ from unittest.mock import patch
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from controller import MediaStore, StateStore, admin_page, detect_outputs, detect_x11_outputs, display_page, load_fleet_nodes, local_fleet_node, master_fleet_node, master_fleet_nodes, page_shell, record_fleet_node, request_node_assignment, request_node_sync, update_fleet_screen_assignment, valid_media_signature
+from controller import MediaStore, StateStore, admin_page, detect_outputs, detect_x11_outputs, display_page, effective_revision, load_fleet_nodes, local_fleet_node, master_fleet_node, master_fleet_nodes, page_shell, record_fleet_node, request_node_assignment, request_node_sync, request_node_takeover, update_fleet_screen_assignment, valid_media_signature
 
 
 class StateStoreTests(unittest.TestCase):
@@ -47,6 +47,26 @@ class StateStoreTests(unittest.TestCase):
             store = StateStore(Path(directory) / "state.json")
             state = store.assign("HDMI-1", "standby", "", "HDMI-1", "video_for_screens")
             self.assertEqual("video_for_screens", state["assignments"]["HDMI-1"]["channel"])
+
+    def test_temporary_takeover_preserves_and_restores_normal_assignment(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = StateStore(Path(directory) / "state.json")
+            state = store.assign("HDMI-1", "standby", "", "Silver Schedule", "schedule")
+            state = store.schedule_takeover("HDMI-1", "image", f"/media/{'a' * 32}", 2_000_000_100, 2_000_000_200)
+            active = store.resolve_assignment(state, state["assignments"]["HDMI-1"], "HDMI-1", now=2_000_000_150)
+            restored = store.resolve_assignment(state, state["assignments"]["HDMI-1"], "HDMI-1", now=2_000_000_201)
+            self.assertTrue(active["takeover"])
+            self.assertEqual("image", active["kind"])
+            self.assertEqual("schedule", restored["channel"])
+
+    def test_effective_revision_changes_at_takeover_boundaries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = StateStore(Path(directory) / "state.json")
+            store.assign("HDMI-1", "standby", "", "Silver Schedule", "schedule")
+            state = store.schedule_takeover("HDMI-1", "image", f"/media/{'a' * 32}", 2_000_000_100, 2_000_000_200)
+            self.assertNotEqual(effective_revision(state, 2_000_000_099), effective_revision(state, 2_000_000_100))
+            self.assertNotEqual(effective_revision(state, 2_000_000_150), effective_revision(state, 2_000_000_200))
+            self.assertEqual(effective_revision(state, 2_000_000_099), effective_revision(state, 2_000_000_200))
 
     def test_updating_channel_increments_revision(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -147,6 +167,18 @@ class FleetNodeTests(unittest.TestCase):
         request = mocked_urlopen.call_args.args[0]
         self.assertEqual("http://100.73.25.2:8788/api/sync/assignment", request.full_url)
         self.assertEqual({"output": "HDMI-1", "channel": "schedule"}, json.loads(request.data))
+
+    @patch("controller.time.sleep")
+    @patch("controller.urlopen")
+    def test_master_can_schedule_a_private_node_takeover(self, mocked_urlopen, _sleep):
+        mocked_urlopen.return_value.__enter__.return_value.status = 202
+        request_node_takeover({"address": "100.73.25.2"}, {
+            "action": "schedule", "output": "HDMI-1", "kind": "image",
+            "source": f"/media/{'a' * 32}", "start_at": 100, "end_at": 200,
+        })
+        requests = [call.args[0] for call in mocked_urlopen.call_args_list]
+        self.assertEqual("http://100.73.25.2:8788/api/sync/now", requests[0].full_url)
+        self.assertEqual("http://100.73.25.2:8788/api/sync/takeover", requests[1].full_url)
 
     def test_master_records_the_new_screen_assignment_without_changing_check_in(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -279,7 +311,18 @@ class DisplayPageTests(unittest.TestCase):
         self.assertIn("Push updates to playback nodes", page)
         self.assertIn("/api/sync/push", page)
         self.assertIn("/api/sync/assignment", page)
-        self.assertIn("Showing:", page)
+        self.assertIn("Normal display:", page)
+
+    def test_master_management_page_has_temporary_takeover_controls(self):
+        page = admin_page("controller").decode()
+        self.assertIn('id="takeover-settings"', page)
+        self.assertIn('id="takeover-screen"', page)
+        self.assertIn('id="takeover-media" class="takeover-media"', page)
+        self.assertIn("/api/sync/takeover", page)
+        self.assertIn("returns to its normal assignment automatically", page)
+
+    def test_playback_management_page_does_not_offer_takeover_controls(self):
+        self.assertNotIn('id="takeover-settings"', admin_page("node").decode())
 
     def test_display_has_quick_channel_menu(self):
         page = display_page("HDMI-A-1", {"kind": "standby", "source": "", "label": "Lobby", "channel": "schedule"}, 2).decode()

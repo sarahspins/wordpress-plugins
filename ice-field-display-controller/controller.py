@@ -94,6 +94,12 @@ def record_fleet_node(payload: dict, address: str, path: Path | None = None) -> 
                 "name": name,
                 "channel": channel if channel in CHANNELS else "",
                 "kind": kind if kind in KINDS else "standby",
+                "takeover": {
+                    "kind": str(item.get("takeover", {}).get("kind", "")),
+                    "source": str(item.get("takeover", {}).get("source", ""))[:32_768],
+                    "start_at": int(item.get("takeover", {}).get("start_at", 0)),
+                    "end_at": int(item.get("takeover", {}).get("end_at", 0)),
+                } if isinstance(item.get("takeover"), dict) else {},
             })
         if len(screens) >= 8:
             break
@@ -144,7 +150,8 @@ def master_fleet_node(store: "StateStore", primary_url: str = "") -> dict:
         "role": "master",
         "screens": [
             {"output": str(output), "name": str(assignment.get("label", output)),
-             "channel": str(assignment.get("channel", "")), "kind": str(assignment.get("kind", "standby"))}
+             "channel": str(assignment.get("channel", "")), "kind": str(assignment.get("kind", "standby")),
+             "takeover": dict(state.get("takeovers", {}).get(output, {}))}
             for output, assignment in state.get("assignments", {}).items()
             if isinstance(assignment, dict)
         ],
@@ -169,7 +176,8 @@ def local_fleet_node(store: "StateStore", config: dict | None = None) -> dict:
         "master_address": urlparse(str(config.get("primary_manifest_url", ""))).hostname or "Display 01",
         "screens": [
             {"output": str(output), "name": str(assignment.get("label", output)),
-             "channel": str(assignment.get("channel", "")), "kind": str(assignment.get("kind", "standby"))}
+             "channel": str(assignment.get("channel", "")), "kind": str(assignment.get("kind", "standby")),
+             "takeover": dict(state.get("takeovers", {}).get(output, {}))}
             for output, assignment in state.get("assignments", {}).items()
             if isinstance(assignment, dict)
         ],
@@ -248,6 +256,32 @@ def update_fleet_screen_assignment(hostname: str, output: str, channel: str, pat
                 os.unlink(temporary)
 
 
+def update_fleet_screen_takeover(hostname: str, output: str, takeover: dict, path: Path | None = None) -> None:
+    """Reflect a master-issued takeover immediately without faking a node check-in."""
+    target = path or fleet_nodes_path()
+    with FLEET_NODES_LOCK:
+        try:
+            saved = json.loads(target.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        node = saved.get("nodes", {}).get(hostname)
+        if not isinstance(node, dict):
+            return
+        for screen in node.get("screens", []):
+            if isinstance(screen, dict) and screen.get("output") == output:
+                screen["takeover"] = dict(takeover)
+                break
+        fd, temporary = tempfile.mkstemp(prefix="fleet-nodes-", suffix=".json", dir=target.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(saved, handle, separators=(",", ":"), sort_keys=True)
+                handle.write("\n")
+            os.replace(temporary, target)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+
+
 def request_node_assignment(node: dict, output: str, channel: str, timeout: int = 5) -> None:
     if not OUTPUT_RE.fullmatch(output) or (channel and channel not in CHANNELS):
         raise ValueError("Invalid screen assignment.")
@@ -259,6 +293,32 @@ def request_node_assignment(node: dict, output: str, channel: str, timeout: int 
     request = Request(
         f"http://{address}:8788/api/sync/assignment",
         data=payload,
+        method="POST",
+        headers={"Content-Type": "application/json", "User-Agent": "IceFieldDisplay/0.1"},
+    )
+    with urlopen(request, timeout=timeout) as response:
+        if response.status not in (200, 202):
+            raise OSError(f"HTTP {response.status}")
+
+
+def request_node_takeover(node: dict, payload: dict, timeout: int = 20) -> None:
+    """Schedule or cancel a temporary takeover on a private playback node."""
+    address = str(node.get("address", ""))
+    ip = ipaddress.ip_address(address)
+    if ip not in ipaddress.ip_network("100.64.0.0/10"):
+        raise ValueError("The playback node does not have a private Tailscale address.")
+    if payload.get("action", "schedule") != "cancel":
+        sync_request = Request(
+            f"http://{address}:8788/api/sync/now", data=b"{}", method="POST",
+            headers={"Content-Type": "application/json", "User-Agent": "IceFieldDisplay/0.1"},
+        )
+        with urlopen(sync_request, timeout=5):
+            pass
+        if int(payload.get("start_at", 0)) <= int(time.time()) + 15:
+            time.sleep(6)
+    request = Request(
+        f"http://{address}:8788/api/sync/takeover",
+        data=json.dumps(payload).encode("utf-8"),
         method="POST",
         headers={"Content-Type": "application/json", "User-Agent": "IceFieldDisplay/0.1"},
     )
@@ -283,6 +343,7 @@ class StateStore:
                 for key, label in CHANNELS.items()
             },
             "assignments": {},
+            "takeovers": {},
         }
 
     def load(self) -> dict:
@@ -377,6 +438,42 @@ class StateStore:
         self.save(state)
         return state
 
+    def schedule_takeover(self, output: str, kind: str, source: str, start_at: int, end_at: int) -> dict:
+        if not OUTPUT_RE.fullmatch(output):
+            raise ValueError("Invalid output name.")
+        kind, source = self.validate_content(kind, source)
+        if kind not in {"image", "video", "slideshow"}:
+            raise ValueError("A takeover must use an image, video, or slideshow.")
+        start_at, end_at = int(start_at), int(end_at)
+        if start_at < 1 or end_at <= start_at:
+            raise ValueError("The takeover end time must be after its start time.")
+        if end_at <= int(time.time()):
+            raise ValueError("The takeover must end in the future.")
+        if end_at - start_at > 7 * 24 * 60 * 60:
+            raise ValueError("A takeover cannot run longer than seven days.")
+        state = self.load()
+        if output not in state.get("assignments", {}):
+            raise ValueError("That screen is not registered on this display node.")
+        state.setdefault("takeovers", {})[output] = {
+            "kind": kind,
+            "source": source,
+            "start_at": start_at,
+            "end_at": end_at,
+            "updated_at": int(time.time()),
+        }
+        state["revision"] = int(state.get("revision", 0)) + 1
+        self.save(state)
+        return state
+
+    def cancel_takeover(self, output: str) -> dict:
+        if not OUTPUT_RE.fullmatch(output):
+            raise ValueError("Invalid output name.")
+        state = self.load()
+        state.setdefault("takeovers", {}).pop(output, None)
+        state["revision"] = int(state.get("revision", 0)) + 1
+        self.save(state)
+        return state
+
     def save_channel(self, channel: str, kind: str, source: str) -> dict:
         if channel not in CHANNELS:
             raise ValueError("Invalid display channel.")
@@ -391,7 +488,7 @@ class StateStore:
         return state
 
     @staticmethod
-    def resolve_assignment(state: dict, assignment: dict) -> dict:
+    def resolve_assignment(state: dict, assignment: dict, output: str = "", now: int | None = None) -> dict:
         resolved = dict(assignment)
         channel = resolved.get("channel", "")
         if channel in CHANNELS:
@@ -399,7 +496,29 @@ class StateStore:
             resolved["kind"] = content.get("kind", "standby")
             resolved["source"] = content.get("source", "")
             resolved["channel_label"] = CHANNELS[channel]
+        takeover = state.get("takeovers", {}).get(output, {}) if output else {}
+        current = int(time.time()) if now is None else int(now)
+        if isinstance(takeover, dict) and int(takeover.get("start_at", 0)) <= current < int(takeover.get("end_at", 0)):
+            resolved.update({
+                "kind": takeover.get("kind", "standby"),
+                "source": takeover.get("source", ""),
+                "takeover": True,
+                "takeover_end_at": int(takeover.get("end_at", 0)),
+            })
         return resolved
+
+
+def effective_revision(state: dict, now: int | None = None) -> int:
+    """Change the browser revision automatically at takeover start/end boundaries."""
+    current = int(time.time()) if now is None else int(now)
+    active = []
+    for output, takeover in state.get("takeovers", {}).items():
+        if isinstance(takeover, dict) and int(takeover.get("start_at", 0)) <= current < int(takeover.get("end_at", 0)):
+            active.append(f"{output}:{takeover.get('updated_at', 0)}")
+    marker = 0
+    if active:
+        marker = int(hashlib.sha256("|".join(sorted(active)).encode()).hexdigest()[:4], 16) or 1
+    return int(state.get("revision", 0)) * 65_536 + marker
 
 
 class MediaStore:
@@ -771,6 +890,7 @@ button:hover{{filter:brightness(.95)}} .return{{display:inline-block;margin:16px
 .media-grid{{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:14px;margin-top:18px}} .media-item{{border:1px solid var(--line);border-radius:12px;overflow:hidden;background:#f8fafb}}
 .media-preview{{height:130px;background:#031f31;display:grid;place-items:center}} .media-preview img,.media-preview video{{width:100%;height:100%;object-fit:contain}} .media-info{{padding:12px}} .media-name{{font-weight:800;overflow-wrap:anywhere}}
 .media-actions{{display:flex;gap:8px;flex-wrap:wrap}} .media-actions button{{margin-top:10px;padding:8px 10px;font-size:13px}}
+.takeover-media{{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:9px;margin-top:8px}} .takeover-choice{{display:flex;gap:9px;align-items:center;padding:10px;border:1px solid var(--line);border-radius:9px;background:#f8fafb;font-weight:650}} .takeover-choice input{{width:auto;margin:0;accent-color:var(--orange)}}
 .node-list{{display:grid;gap:9px;margin-top:14px}} .node-row{{display:grid;grid-template-columns:minmax(180px,1fr) auto;gap:8px 18px;padding:12px 14px;border:1px solid var(--line);border-radius:10px;background:#f8fafb}} .node-row.current{{background:#fff8d8;border-color:#e6d58a}} .node-row strong{{color:var(--navy)}} .node-meta{{color:var(--muted);font-size:14px}} .node-age{{text-align:right}} .current-node{{display:inline-block;margin-left:7px;padding:2px 7px;border-radius:999px;background:#f3df83;color:#604f00;font-size:12px;font-weight:800;vertical-align:1px}} .fleet-screens{{display:grid;gap:7px;margin-top:8px}} .fleet-screen{{display:grid;grid-template-columns:minmax(180px,1fr) minmax(180px,260px);gap:8px;align-items:center}} .fleet-screen select{{padding:7px;font-size:14px}} .fleet-screen-status{{grid-column:1/-1;min-height:0;margin:0;font-size:13px}}
 code{{font-size:.9em;background:#eef3f6;padding:2px 5px;border-radius:5px}}
 .settings-group>summary{{cursor:pointer;color:var(--navy);font-size:23px;font-weight:800;list-style-position:outside;margin-left:20px}} .settings-group>summary::marker{{color:var(--orange)}} .settings-group[open]>summary{{margin-bottom:8px}} .settings-group-content{{margin-top:8px}} .master-control-note{{margin:4px 0 12px;padding:9px 12px;border-left:4px solid var(--orange);background:#fff5ec;color:#68422d;border-radius:4px}}
@@ -786,6 +906,12 @@ def admin_page(sync_mode: str | None = None) -> bytes:
     media_title = "Local Media Library" if is_master else "Local Media Library — Controlled by Display 01"
     content_title = "Display Content" if is_master else "Display Content — Controlled by Display 01"
     control_note = "" if is_master else '<p class="master-control-note"><strong>Shared content is synchronized from Display 01.</strong> Expand this section only when a local change or troubleshooting step is required.</p>'
+    takeover_section = "" if not is_master else """
+<section id="takeover-settings" class="card wide"><h2>Temporary screen takeover</h2><p class="muted">Temporarily replace any fleet screen with one image, one video, or a custom image slideshow. The screen returns to its normal assignment automatically when the duration ends.</p>
+<div class="grid"><div><label>Screen</label><select id="takeover-screen"><option value="">Loading fleet screens…</option></select></div><div><label>Begin</label><input id="takeover-start" type="datetime-local"></div><div><label>Duration (minutes)</label><input id="takeover-duration" type="number" min="1" max="10080" value="60"></div><div><label>Slideshow hold (seconds)</label><input id="takeover-hold" type="number" min="2" max="120" value="8"></div></div>
+<label>Takeover media</label><div id="takeover-media" class="takeover-media"></div><p class="muted">Choose one image or video, or check multiple images for a slideshow.</p>
+<button id="takeover-save" type="button">Schedule takeover</button> <button id="takeover-cancel" type="button" class="danger">Cancel takeover for this screen</button><div id="takeover-result" class="status" aria-live="polite"></div></section>
+"""
     body = f"""
 <div class="summary"><span class="pill" id="node">Loading node…</span><span class="pill" id="health">Checking screens…</span></div>
 <details id="local-media-settings" class="card wide settings-group"{expanded}><summary>{media_title}</summary><div class="settings-group-content">{control_note}<p class="muted">Upload once and play directly from this Pi, even if the website is unavailable. Supported: MP4, WebM, PNG, JPEG, WebP, and SVG.</p>
@@ -794,6 +920,7 @@ def admin_page(sync_mode: str | None = None) -> bytes:
 <details id="display-content-settings" class="card wide settings-group"{expanded}><summary>{content_title}</summary><div class="settings-group-content">{control_note}<p class="muted">Define each familiar Ice &amp; Field display once, then choose its name on any connected screen.</p><div id="channels" class="grid"></div></div></details>
 <h2>Connected Screens</h2>
 <div id="screens" class="grid"></div>
+{takeover_section}
 <section class="card wide" style="margin-top:24px"><h2>Attached TV power</h2><p class="muted" id="tv-power-detail">Checking HDMI-CEC…</p><button id="tv-power-toggle" type="button" class="secondary" disabled>Checking TV…</button><div id="tv-power-result" class="status" aria-live="polite"></div></section>
 <section class="card wide" style="margin-top:24px"><h2>Fleet synchronization</h2><p class="muted">Display 01 is the master. Other nodes pull shared channels and media every five minutes, with WordPress as their recovery source.</p><div id="fleet-nodes" class="node-list"><p class="muted">Checking attached nodes…</p></div><button id="fleet-push" type="button" class="secondary" hidden>Push updates to playback nodes</button><div id="fleet-push-result" class="status" aria-live="polite"></div><a class="return" href="/sync-settings">Open synchronization settings</a></section>
 <noscript><div class="card">JavaScript is required to manage screen assignments.</div></noscript>
@@ -808,10 +935,14 @@ async function loadStatus(){
   document.querySelector('#node').textContent = `${data.state.node.name} · ${data.state.node.id}`;
   document.querySelector('#health').textContent = `${data.outputs.length} connected screen${data.outputs.length === 1 ? '' : 's'}`;
   document.querySelector('#storage').textContent=`Local storage: ${size(data.storage.free)} free of ${size(data.storage.total)}`;
-  renderMedia(data); renderChannels(data); renderScreens(data); renderTvPower(data.tv_power||{}); document.querySelector('#fleet-push').hidden=data.sync_mode!=='controller'; loadFleetNodes();
+  renderMedia(data); renderChannels(data); renderScreens(data); renderTvPower(data.tv_power||{}); renderTakeoverMedia(data); document.querySelector('#fleet-push').hidden=data.sync_mode!=='controller'; loadFleetNodes();
 }
-function fleetScreenMarkup(node,screen,canManage){const labels={schedule:'Schedule',pricing:'Pricing',rules:'Public Skating Rules',video_for_screens:'Video for Screens'},channel=screen.channel||'',custom=!channel&&screen.kind&&screen.kind!=='standby',display=labels[channel]||(custom?'Custom content':'Standby'),customOption=custom?'<option value="__custom" selected disabled>Custom content</option>':'',options=customOption+[['','Standby'],...Object.entries(labels)].map(([value,label])=>`<option value="${value}"${!custom&&value===channel?' selected':''}>${label}</option>`).join('');return `<div class="fleet-screen"><div><strong>${esc(screen.name||screen.output)}</strong><div class="node-meta">${esc(screen.output)} · Showing: ${esc(display)}</div></div>${canManage?`<select data-fleet-host="${esc(node.hostname)}" data-fleet-output="${esc(screen.output)}" data-saved="${esc(custom?'__custom':channel)}" aria-label="Content shown on ${esc(screen.name||screen.output)}">${options}</select>`:''}<div class="status fleet-screen-status" aria-live="polite"></div></div>`;}
-async function loadFleetNodes(){const root=document.querySelector('#fleet-nodes');try{const response=await fetch('/api/sync/nodes',{cache:'no-store'}),data=await response.json();if(!response.ok)throw new Error(data.error||'Could not read attached nodes.');if(!data.nodes.length){root.innerHTML='<p class="muted">No display nodes are registered yet.</p>';return;}const now=Date.now();root.innerHTML=data.nodes.map(node=>{const updated=new Date(Number(node.last_updated)*1000),age=Math.max(0,now-updated.getTime()),master=node.role==='master',current=node.hostname===data.current_hostname,state=master?'Master controller':age>15*60*1000?'Check-in overdue':'Recently synced',dateLabel=master?'Content updated':'Last synced',screens=node.screens||[],screenText=screens.length?`<div class="fleet-screens">${screens.map(screen=>fleetScreenMarkup(node,screen,data.can_manage)).join('')}</div>`:'<div class="node-meta">Screens: Not named yet</div>';return `<div class="node-row${current?' current':''}"><div><strong>${esc(node.hostname)}</strong>${current?'<span class="current-node">Current node</span>':''}<div class="node-meta">${master?'Master':'Playback node'} · Revision ${Number(node.revision)||0} · ${esc(node.address||'Private network')}</div>${screenText}</div><div class="node-age"><strong>${state}</strong><div class="node-meta">${dateLabel} ${updated.toLocaleString()}</div></div></div>`;}).join('');root.querySelectorAll('[data-fleet-host]').forEach(select=>select.addEventListener('change',saveFleetAssignment));}catch(error){root.innerHTML=`<p class="error">${esc(error.message)}</p>`;}}
+function fleetScreenMarkup(node,screen,canManage){const labels={schedule:'Schedule',pricing:'Pricing',rules:'Public Skating Rules',video_for_screens:'Video for Screens'},channel=screen.channel||'',custom=!channel&&screen.kind&&screen.kind!=='standby',display=labels[channel]||(custom?'Custom content':'Standby'),customOption=custom?'<option value="__custom" selected disabled>Custom content</option>':'',options=customOption+[['','Standby'],...Object.entries(labels)].map(([value,label])=>`<option value="${value}"${!custom&&value===channel?' selected':''}>${label}</option>`).join(''),takeover=screen.takeover||{},now=Math.floor(Date.now()/1000),takeoverText=takeover.end_at>now?(takeover.start_at<=now?`<div class="node-meta"><strong>Temporary takeover active</strong> until ${new Date(takeover.end_at*1000).toLocaleString()}</div>`:`<div class="node-meta"><strong>Takeover scheduled</strong> for ${new Date(takeover.start_at*1000).toLocaleString()}</div>`):'';return `<div class="fleet-screen"><div><strong>${esc(screen.name||screen.output)}</strong><div class="node-meta">${esc(screen.output)} · Normal display: ${esc(display)}</div>${takeoverText}</div>${canManage?`<select data-fleet-host="${esc(node.hostname)}" data-fleet-output="${esc(screen.output)}" data-saved="${esc(custom?'__custom':channel)}" aria-label="Content shown on ${esc(screen.name||screen.output)}">${options}</select>`:''}<div class="status fleet-screen-status" aria-live="polite"></div></div>`;}
+async function loadFleetNodes(){const root=document.querySelector('#fleet-nodes');try{const response=await fetch('/api/sync/nodes',{cache:'no-store'}),data=await response.json();if(!response.ok)throw new Error(data.error||'Could not read attached nodes.');renderTakeoverScreens(data.nodes||[]);if(!data.nodes.length){root.innerHTML='<p class="muted">No display nodes are registered yet.</p>';return;}const now=Date.now();root.innerHTML=data.nodes.map(node=>{const updated=new Date(Number(node.last_updated)*1000),age=Math.max(0,now-updated.getTime()),master=node.role==='master',current=node.hostname===data.current_hostname,state=master?'Master controller':age>15*60*1000?'Check-in overdue':'Recently synced',dateLabel=master?'Content updated':'Last synced',screens=node.screens||[],screenText=screens.length?`<div class="fleet-screens">${screens.map(screen=>fleetScreenMarkup(node,screen,data.can_manage)).join('')}</div>`:'<div class="node-meta">Screens: Not named yet</div>';return `<div class="node-row${current?' current':''}"><div><strong>${esc(node.hostname)}</strong>${current?'<span class="current-node">Current node</span>':''}<div class="node-meta">${master?'Master':'Playback node'} · Revision ${Number(node.revision)||0} · ${esc(node.address||'Private network')}</div>${screenText}</div><div class="node-age"><strong>${state}</strong><div class="node-meta">${dateLabel} ${updated.toLocaleString()}</div></div></div>`;}).join('');root.querySelectorAll('[data-fleet-host]').forEach(select=>select.addEventListener('change',saveFleetAssignment));}catch(error){root.innerHTML=`<p class="error">${esc(error.message)}</p>`;}}
+function renderTakeoverMedia(data){const root=document.querySelector('#takeover-media');if(!root)return;root.innerHTML=(data.media||[]).filter(item=>item.kind==='image'||item.kind==='video').map(item=>`<label class="takeover-choice"><input type="checkbox" value="${esc(item.url)}" data-kind="${esc(item.kind)}"><span>${esc(item.name)} <small>(${esc(item.kind)})</small></span></label>`).join('')||'<p class="muted">Upload takeover media to the Local Media Library first.</p>';}
+function renderTakeoverScreens(nodes){const select=document.querySelector('#takeover-screen');if(!select)return;const previous=select.value,options=[];(nodes||[]).forEach(node=>(node.screens||[]).forEach(screen=>options.push(`<option value="${esc(JSON.stringify({hostname:node.hostname,output:screen.output}))}">${esc(screen.name||screen.output)} — ${esc(node.hostname)}</option>`)));select.innerHTML=options.join('')||'<option value="">No fleet screens found</option>';if([...select.options].some(option=>option.value===previous))select.value=previous;}
+function takeoverPayload(action='schedule'){const target=JSON.parse(document.querySelector('#takeover-screen').value||'{}'),selected=[...document.querySelectorAll('#takeover-media input:checked')],duration=Math.max(1,Math.min(10080,Number(document.querySelector('#takeover-duration').value)||60)),startValue=document.querySelector('#takeover-start').value,startAt=startValue?Math.floor(new Date(startValue).getTime()/1000):Math.floor(Date.now()/1000);if(!target.hostname||!target.output)throw new Error('Choose a screen.');if(action==='cancel')return {...target,action};if(!selected.length)throw new Error('Choose takeover media.');const kinds=selected.map(option=>option.dataset.kind);if(selected.length>1&&kinds.some(kind=>kind!=='image'))throw new Error('A slideshow can contain images only.');let kind=selected.length>1?'slideshow':kinds[0],source=selected[0].value;if(kind==='slideshow'){const hold=Math.max(2,Math.min(120,Number(document.querySelector('#takeover-hold').value)||8));source=JSON.stringify({slides:selected.map(option=>option.value),seconds:hold});}return {...target,action,kind,source,start_at:startAt,end_at:startAt+duration*60};}
+async function saveTakeover(action='schedule'){const result=document.querySelector('#takeover-result'),button=document.querySelector(action==='cancel'?'#takeover-cancel':'#takeover-save');try{const payload=takeoverPayload(action);button.disabled=true;result.className='status';result.textContent=action==='cancel'?'Cancelling takeover…':'Scheduling takeover…';const response=await fetch('/api/sync/takeover',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}),data=await response.json();if(!response.ok)throw new Error(data.error||'Could not update the takeover.');result.classList.add('success');result.textContent=action==='cancel'?'Takeover cancelled; the normal screen is restored.':'Takeover scheduled. The normal screen will return automatically.';setTimeout(loadStatus,1200);}catch(error){result.className='status error';result.textContent=error.message;}finally{button.disabled=false;}}
 async function saveFleetAssignment(event){const select=event.currentTarget,status=select.closest('.fleet-screen').querySelector('.fleet-screen-status'),previous=select.dataset.saved||'';select.disabled=true;status.className='status fleet-screen-status';status.textContent='Updating screen…';try{const response=await fetch('/api/sync/assignment',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({hostname:select.dataset.fleetHost,output:select.dataset.fleetOutput,channel:select.value})}),data=await response.json();if(!response.ok)throw new Error(data.error||'Could not change this screen.');select.dataset.saved=select.value;status.classList.add('success');status.textContent='Screen updated.';setTimeout(loadFleetNodes,1500);}catch(error){select.value=previous;status.classList.add('error');status.textContent=error.message;}finally{select.disabled=false;}}
 async function pushFleetSync(){const button=document.querySelector('#fleet-push'),result=document.querySelector('#fleet-push-result');button.disabled=true;result.className='status';result.textContent='Requesting updates…';try{const response=await fetch('/api/sync/push',{method:'POST'}),data=await response.json();if(!response.ok)throw new Error(data.error||'Could not request node updates.');const successful=(data.results||[]).filter(item=>item.ok).length,failed=(data.results||[]).length-successful;result.classList.add(failed?'error':'success');result.textContent=`Update requested on ${successful} node${successful===1?'':'s'}${failed?`; ${failed} could not be reached`:''}.`;setTimeout(loadFleetNodes,2500);}catch(error){result.classList.add('error');result.textContent=error.message;}finally{button.disabled=false;}}
 function renderTvPower(power){const button=document.querySelector('#tv-power-toggle'),detail=document.querySelector('#tv-power-detail');if(!power.available){button.disabled=true;button.textContent='HDMI-CEC unavailable';detail.textContent=power.message||'This Pi does not currently have an HDMI-CEC connection.';return;}button.disabled=false;button.dataset.action=power.state==='on'?'standby':'on';button.textContent=power.state==='on'?'Turn TV off':'Turn TV on';const mode=power.mode==='manual'?'Manual override active':'Following rink schedule';const next=power.next_transition?` Next automatic transition: ${new Date(power.next_transition).toLocaleString()}.`:'';detail.textContent=`${mode}. Last requested state: ${power.state==='standby'?'off':power.state}.${next}`;}
@@ -868,6 +999,8 @@ async function removeMedia(item,card){if(!confirm(`Remove “${item.name}” fro
 document.querySelector('#media-upload').addEventListener('click',uploadMedia);
 document.querySelector('#tv-power-toggle').addEventListener('click',toggleTvPower);
 document.querySelector('#fleet-push').addEventListener('click',pushFleetSync);
+const takeoverSave=document.querySelector('#takeover-save'),takeoverCancel=document.querySelector('#takeover-cancel'),takeoverStart=document.querySelector('#takeover-start');
+if(takeoverSave){takeoverSave.addEventListener('click',()=>saveTakeover('schedule'));takeoverCancel.addEventListener('click',()=>saveTakeover('cancel'));const now=new Date(Date.now()-new Date().getTimezoneOffset()*60000);takeoverStart.value=now.toISOString().slice(0,16);}
 loadStatus().catch(error=>{document.querySelector('#health').textContent='Controller unavailable'; document.querySelector('#screens').innerHTML=`<section class="card error">${esc(error.message)}</section>`;});
 """
     return page_shell(APP_NAME, body, script)
@@ -979,7 +1112,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_bytes(json_bytes({"version": VERSION, "sync_mode": load_sync_config().get("mode", "node"), "state": self.store.load(), "outputs": detect_outputs(), "media": self.media.list(), "tv_power": tv_power_status(), "storage": {"total": storage.total, "used": storage.used, "free": storage.free}}), "application/json")
             return
         if path == "/api/revision":
-            self.send_bytes(json_bytes({"revision": self.store.load().get("revision", 0)}), "application/json")
+            self.send_bytes(json_bytes({"revision": effective_revision(self.store.load())}), "application/json")
             return
         if path == "/api/sync/manifest":
             self.send_bytes(json_bytes(self.media.sync_manifest(self.store.load())), "application/json")
@@ -1012,8 +1145,8 @@ class Handler(BaseHTTPRequestHandler):
             if output not in state.get("assignments", {}) and load_sync_config().get("mode") == "node":
                 state = self.store.assign(output, "standby", "", output, "video_for_screens")
             assignment = state.get("assignments", {}).get(output, {"kind": "standby", "label": output, "source": ""})
-            assignment = self.store.resolve_assignment(state, assignment)
-            self.send_bytes(display_page(output, assignment, state.get("revision", 0)), "text/html; charset=utf-8")
+            assignment = self.store.resolve_assignment(state, assignment, output)
+            self.send_bytes(display_page(output, assignment, effective_revision(state)), "text/html; charset=utf-8")
             return
         self.send_error(HTTPStatus.NOT_FOUND)
 
@@ -1062,6 +1195,36 @@ class Handler(BaseHTTPRequestHandler):
                     request_node_assignment(node, output, channel)
                     update_fleet_screen_assignment(hostname, output, channel)
                 self.send_bytes(json_bytes({"ok": True, "hostname": hostname, "output": output, "channel": channel}), "application/json", HTTPStatus.ACCEPTED)
+            except (ValueError, TypeError, json.JSONDecodeError, OSError) as error:
+                self.send_bytes(json_bytes({"ok": False, "error": str(error)}), "application/json", HTTPStatus.BAD_REQUEST)
+            return
+        if parsed.path == "/api/sync/takeover":
+            if load_sync_config().get("mode") != "controller":
+                self.send_bytes(json_bytes({"ok": False, "error": "Temporary takeovers can only be managed from the master controller."}), "application/json", HTTPStatus.CONFLICT)
+                return
+            try:
+                length = min(int(self.headers.get("Content-Length", "0")), 32_768)
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                hostname = str(payload.get("hostname", "")).strip()
+                output = str(payload.get("output", "")).strip()
+                action = str(payload.get("action", "schedule")).strip()
+                if not FLEET_NODE_RE.fullmatch(hostname):
+                    raise ValueError("Invalid display node.")
+                command = {key: payload.get(key) for key in ("action", "output", "kind", "source", "start_at", "end_at")}
+                if hostname == socket.gethostname():
+                    if action == "cancel":
+                        state = self.store.cancel_takeover(output)
+                    else:
+                        state = self.store.schedule_takeover(output, str(payload.get("kind", "")), str(payload.get("source", "")), int(payload.get("start_at", 0)), int(payload.get("end_at", 0)))
+                    revision = state.get("revision", 0)
+                else:
+                    node = fleet_node(hostname)
+                    if not node:
+                        raise ValueError("That playback node is not registered with the master.")
+                    request_node_takeover(node, command)
+                    update_fleet_screen_takeover(hostname, output, {} if action == "cancel" else command)
+                    revision = None
+                self.send_bytes(json_bytes({"ok": True, "hostname": hostname, "output": output, "revision": revision}), "application/json", HTTPStatus.ACCEPTED)
             except (ValueError, TypeError, json.JSONDecodeError, OSError) as error:
                 self.send_bytes(json_bytes({"ok": False, "error": str(error)}), "application/json", HTTPStatus.BAD_REQUEST)
             return
@@ -1151,6 +1314,13 @@ class Handler(BaseHTTPRequestHandler):
                 return False
         users = [assignment.get("label", output) for output, assignment in state.get("assignments", {}).items() if uses_media(assignment)]
         users.extend(content.get("label", CHANNELS.get(key, key)) for key, content in state.get("channels", {}).items() if uses_media(content))
+        now = int(time.time())
+        users.extend(f"temporary takeover on {state.get('assignments', {}).get(output, {}).get('label', output)}" for output, content in state.get("takeovers", {}).items() if isinstance(content, dict) and int(content.get("end_at", 0)) > now and uses_media(content))
+        for node in load_fleet_nodes():
+            for screen in node.get("screens", []):
+                takeover = screen.get("takeover", {}) if isinstance(screen, dict) else {}
+                if isinstance(takeover, dict) and int(takeover.get("end_at", 0)) > now and uses_media(takeover):
+                    users.append(f"temporary takeover on {screen.get('name', screen.get('output', 'playback screen'))}")
         if users:
             self.send_bytes(json_bytes({"ok": False, "error": f"This file is currently assigned to {', '.join(users)}. Change those screens before removing it."}), "application/json", HTTPStatus.CONFLICT)
             return
@@ -1288,6 +1458,22 @@ class SyncHandler(Handler):
             except (ValueError, TypeError, json.JSONDecodeError, OSError) as error:
                 self.send_bytes(json_bytes({"ok": False, "error": str(error)}), "application/json", HTTPStatus.BAD_REQUEST)
             return
+        if path == "/api/sync/takeover" and load_sync_config().get("mode") == "node":
+            if not self.allowed_master_client():
+                self.send_error(HTTPStatus.FORBIDDEN)
+                return
+            try:
+                length = min(int(self.headers.get("Content-Length", "0")), 32_768)
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                output = str(payload.get("output", "")).strip()
+                if str(payload.get("action", "schedule")) == "cancel":
+                    state = self.store.cancel_takeover(output)
+                else:
+                    state = self.store.schedule_takeover(output, str(payload.get("kind", "")), str(payload.get("source", "")), int(payload.get("start_at", 0)), int(payload.get("end_at", 0)))
+                self.send_bytes(json_bytes({"ok": True, "revision": state.get("revision", 0)}), "application/json", HTTPStatus.ACCEPTED)
+            except (ValueError, TypeError, json.JSONDecodeError, OSError) as error:
+                self.send_bytes(json_bytes({"ok": False, "error": str(error)}), "application/json", HTTPStatus.BAD_REQUEST)
+            return
         if path == "/api/sync/now" and load_sync_config().get("mode") == "node":
             (state_directory() / "sync-now").touch()
             self.send_bytes(json_bytes({"ok": True}), "application/json", HTTPStatus.ACCEPTED)
@@ -1296,7 +1482,7 @@ class SyncHandler(Handler):
             self.send_error(HTTPStatus.METHOD_NOT_ALLOWED)
             return
         try:
-            length = min(int(self.headers.get("Content-Length", "0")), 4096)
+            length = min(int(self.headers.get("Content-Length", "0")), 65_536)
             payload = json.loads(self.rfile.read(length).decode("utf-8"))
             node = record_fleet_node(payload, self.client_address[0])
             self.send_bytes(json_bytes({"ok": True, "node": node}), "application/json")

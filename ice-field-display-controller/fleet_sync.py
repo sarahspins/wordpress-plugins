@@ -192,7 +192,8 @@ def sync_node(config: dict, store: StateStore, media: MediaStore) -> str:
                     screens = [
                         {"output": str(output), "name": str(assignment.get("label", output)),
                          "channel": str(assignment.get("channel", "")),
-                         "kind": str(assignment.get("kind", "standby"))}
+                         "kind": str(assignment.get("kind", "standby")),
+                         "takeover": dict(state.get("takeovers", {}).get(output, {}))}
                         for output, assignment in state.get("assignments", {}).items()
                         if isinstance(assignment, dict)
                     ]
