@@ -10,6 +10,8 @@ LG TVs must have **SIMPLINK (HDMI-CEC)** enabled. The installer enables `ice-fie
 
 ### Unattended connectivity recovery
 
+Schedule-channel TVs keep a local copy of the public weekly rink calendar. If the live schedule page cannot be reached, the display shows the saved entries for today's rink with their last-updated time. Screen labels or schedule paths containing just Gold or Silver select that rink for the fallback. If today is missing, the TV shows a branded front-desk message. The display checks the live page every 30 seconds and automatically returns to it once it loads. The Pi installer deploys this feature without a WordPress update.
+
 Run `sudo ./install-recovery.sh` once on every display Pi. This enables NetworkManager, SSH, and Tailscale at boot; checks the local gateway and Tailscale every two minutes; restarts only the failed networking layer after two consecutive failures; and repeats recovery without making local playback depend on the network. Tailscale health requires an actual response from another display node rather than trusting its occasionally stale local “Online” status. It does not reboot merely because Wi-Fi or the building internet is unavailable.
 
 The recovery installer also keeps up to 14 days of system logs with a 200 MB cap so the previous boot can be diagnosed. When `/dev/watchdog` is available, systemd's hardware watchdog is enabled to recover a completely frozen board. A reboot after installation is recommended to validate the full boot and watchdog path.

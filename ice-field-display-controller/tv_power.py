@@ -7,6 +7,7 @@ import json
 import os
 import re
 import subprocess
+import threading
 import time
 from datetime import datetime, time as clock_time, timedelta
 from pathlib import Path
@@ -58,7 +59,7 @@ def fetch_schedule(config: dict, now: datetime, cache_path: Path) -> dict:
     try:
         with urlopen(request, timeout=15) as response:
             payload = json.loads(response.read().decode("utf-8"))
-        if not isinstance(payload.get("days"), list):
+        if not isinstance(payload, dict) or payload.get("weekStart") != week_start(now) or not isinstance(payload.get("days"), list):
             raise ValueError("Weekly schedule has no daily data.")
         temporary = cache_path.with_suffix(".tmp")
         temporary.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
@@ -79,6 +80,36 @@ def parse_local(value: str, timezone: ZoneInfo) -> datetime:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone)
     return parsed.astimezone(timezone)
+
+
+snapshot_lock = threading.Lock()
+
+
+def schedule_snapshot(config: dict, directory: Path, now: datetime | None = None) -> dict:
+    """Keep a separate durable cache even on nodes without a CEC adapter."""
+    now = now or datetime.now(ZoneInfo(str(config["timezone"])))
+    day_key = now.date().isoformat()
+    cache = directory / "display-weekly-schedule.json"
+    with snapshot_lock:
+        try:
+            # Multiple HDMI outputs poll independently. Coalesce nearby reads.
+            if cache.exists() and 0 <= time.time() - cache.stat().st_mtime < 45:
+                payload = json.loads(cache.read_text(encoding="utf-8"))
+            else:
+                payload = fetch_schedule(config, now, cache)
+        except (OSError, ValueError):
+            # The CEC service may already have a usable snapshot on this node.
+            cache = directory / "weekly-schedule.json"
+            try:
+                payload = json.loads(cache.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return {"day": None}
+        days = payload.get("days") if isinstance(payload, dict) else None
+        day = next((item for item in days if isinstance(item, dict) and item.get("date") == day_key), None) if isinstance(days, list) else None
+        if day is None:
+            return {"day": None}
+        updated = payload.get("generatedAt") or datetime.fromtimestamp(cache.stat().st_mtime, now.tzinfo).isoformat()
+    return {"day": day, "updated": updated, "timezone": str(config["timezone"])}
 
 
 def event_window(payload: dict, now: datetime, config: dict) -> tuple[datetime, datetime] | None:

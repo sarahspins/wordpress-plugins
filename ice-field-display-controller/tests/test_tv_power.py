@@ -1,10 +1,13 @@
 import datetime as dt
+import json
+import os
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
-from tv_power import cec_devices, desired_state, event_window, fallback_window, next_transition, schedule_url, send_cec, week_start
+from tv_power import cec_devices, desired_state, event_window, fallback_window, next_transition, schedule_snapshot, schedule_url, send_cec, week_start
 
 
 ZONE = ZoneInfo("America/Chicago")
@@ -19,6 +22,18 @@ CONFIG = {
 
 
 class TvPowerTests(unittest.TestCase):
+    @patch("tv_power.urlopen", side_effect=OSError("Wi-Fi disconnected"))
+    def test_display_snapshot_uses_persisted_today_and_rejects_yesterday(self, _):
+        with tempfile.TemporaryDirectory() as scratch:
+            directory = Path(scratch)
+            now = dt.datetime(2026, 12, 1, 9, tzinfo=ZONE)
+            day = {"date": "2026-12-01", "gold": [], "silver": [{"title": "Public Skating"}]}
+            cache = directory / "display-weekly-schedule.json"
+            cache.write_text(json.dumps({"weekStart": week_start(now), "days": [day]}))
+            os.utime(cache, (0, 0))
+            self.assertEqual(day, schedule_snapshot(CONFIG, directory, now)["day"])
+            self.assertIsNone(schedule_snapshot(CONFIG, directory, now + dt.timedelta(days=1))["day"])
+
     @patch("tv_power.time.sleep")
     @patch("tv_power.subprocess.run")
     def test_wake_announces_detected_hdmi_as_active_source(self, run, sleep):

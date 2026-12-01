@@ -1033,7 +1033,17 @@ def display_page(output: str, assignment: dict, revision: int) -> bytes:
     current_channel = assignment.get("channel", "")
     slideshow_script = ""
     if kind == "web":
-        content = f'<div class="web-frame"><iframe src="{source}" title="{label}" allow="autoplay; fullscreen"></iframe></div>'
+        if current_channel == "schedule" and not assignment.get("takeover"):
+            content = (
+                f'<div class="web-frame" hidden><iframe data-source="{source}" title="{label}" allow="autoplay; fullscreen"></iframe></div>'
+                '<div class="offline-schedule"><header><img src="/assets/ice-and-field-logo-white.svg" alt="Ice &amp; Field">'
+                '<div><h1>Today’s Schedule</h1><p data-schedule-status>Connecting to the schedule…</p></div></header>'
+                '<div data-schedule-content></div></div>'
+                '<script defer src="/assets/offline-schedule.js"></script>'
+                '<link rel="stylesheet" href="/assets/offline-schedule.css">'
+            )
+        else:
+            content = f'<div class="web-frame"><iframe src="{source}" title="{label}" allow="autoplay; fullscreen"></iframe></div>'
     elif kind == "image":
         content = f'<img src="{source}" alt="{label}">'
     elif kind == "video":
@@ -1114,6 +1124,11 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/revision":
             self.send_bytes(json_bytes({"revision": effective_revision(self.store.load())}), "application/json")
             return
+        if path == "/api/schedule/snapshot":
+            from tv_power import load_config, schedule_snapshot
+
+            self.send_bytes(json_bytes(schedule_snapshot(load_config(), state_directory())), "application/json")
+            return
         if path == "/api/sync/manifest":
             self.send_bytes(json_bytes(self.media.sync_manifest(self.store.load())), "application/json")
             return
@@ -1124,6 +1139,8 @@ class Handler(BaseHTTPRequestHandler):
             "/assets/ice-and-field-logo-white.svg": ("ice-and-field-logo-white.svg", "image/svg+xml"),
             "/assets/ice-and-field-logo.svg": ("ice-and-field-logo.svg", "image/svg+xml"),
             "/assets/ice-and-field-logo-white.png": ("ice-and-field-logo-white.png", "image/png"),
+            "/assets/offline-schedule.js": ("offline-schedule.js", "application/javascript"),
+            "/assets/offline-schedule.css": ("offline-schedule.css", "text/css"),
         }
         if path in logo_assets:
             filename, content_type = logo_assets[path]
