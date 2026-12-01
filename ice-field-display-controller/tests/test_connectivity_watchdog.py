@@ -13,9 +13,24 @@ class ConnectivityWatchdogTests(unittest.TestCase):
             path = Path(directory) / "state.json"
             watchdog.save_state({"network_failures": 2, "tailscale_failures": 3}, path)
             self.assertEqual(
-                {"network_failures": 2, "tailscale_failures": 3},
+                {"network_failures": 2, "tailscale_failures": 3, "wifi_failures": 0},
                 watchdog.load_state(path),
             )
+
+    def test_wifi_reboot_is_latched_until_wifi_recovers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            latch = Path(directory) / "attempted"
+            with patch.object(watchdog, "REBOOT_LATCH", latch), patch.object(watchdog, "run") as run:
+                run.return_value.returncode = 0
+                watchdog.reboot_once(latch)
+                watchdog.reboot_once(latch)
+                run.assert_called_once_with(["systemctl", "--no-block", "reboot"])
+                run.return_value.stdout = "30 (disconnected)"
+                watchdog.clear_reboot_guard()
+                self.assertTrue(latch.exists())
+                run.return_value.stdout = "100 (connected)"
+                watchdog.clear_reboot_guard()
+                self.assertFalse(latch.exists())
 
     def test_tailscale_requires_running_and_online(self):
         with patch("connectivity_watchdog.run") as run:
@@ -48,7 +63,7 @@ class ConnectivityWatchdogTests(unittest.TestCase):
             self.assertEqual(1, run.call_count)
 
     def test_network_recovery_waits_for_two_failures(self):
-        with patch("connectivity_watchdog.run") as run:
+        with patch("connectivity_watchdog.log_wireless_status"), patch("connectivity_watchdog.run") as run:
             watchdog.recover_network(1)
             run.assert_not_called()
             watchdog.recover_network(2)

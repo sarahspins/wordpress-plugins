@@ -11,6 +11,9 @@ from pathlib import Path
 
 
 STATE_PATH = Path("/run/ice-field-display-connectivity-watchdog.json")
+REBOOT_OPT_IN = Path("/etc/ice-field-display/wifi-reboot-enabled")
+REBOOT_LATCH = Path("/var/lib/ice-field-display/wifi-reboot-attempted")
+WIFI_REBOOT_FAILURES = 6
 DISPLAY_PEERS = {
     "ice-and-field-display-01": "100.112.216.40",
     "ice-and-field-display-02": "100.73.25.2",
@@ -60,9 +63,10 @@ def load_state(path: Path = STATE_PATH) -> dict[str, int]:
         return {
             "network_failures": int(payload.get("network_failures", 0)),
             "tailscale_failures": int(payload.get("tailscale_failures", 0)),
+            "wifi_failures": int(payload.get("wifi_failures", 0)),
         }
     except (OSError, ValueError, TypeError, json.JSONDecodeError):
-        return {"network_failures": 0, "tailscale_failures": 0}
+        return {"network_failures": 0, "tailscale_failures": 0, "wifi_failures": 0}
 
 
 def save_state(state: dict[str, int], path: Path = STATE_PATH) -> None:
@@ -72,16 +76,74 @@ def save_state(state: dict[str, int], path: Path = STATE_PATH) -> None:
 
 
 def recover_network(failures: int) -> None:
+    if failures in (1, 2) or failures % 5 == 0:
+        log_wireless_status()
     if failures == 2 or failures % 5 == 0:
         print(f"Gateway unavailable for {failures} checks; restarting NetworkManager.", flush=True)
         run(["systemctl", "restart", "NetworkManager.service"])
         run(["nmcli", "device", "connect", "wlan0"])
 
 
+def log_wireless_status() -> None:
+    """Capture lightweight Wi-Fi diagnostics before attempting a reset."""
+    try:
+        if not Path("/sys/class/net/wlan0").exists():
+            print("Wi-Fi diagnostic: wlan0 is missing.", flush=True)
+            return
+        device = run(["nmcli", "-g", "GENERAL.STATE,IP4.ADDRESS", "device", "show", "wlan0"])
+        lines = device.stdout.splitlines()
+        state = lines[0] if device.returncode == 0 and lines else "unknown"
+        has_address = device.returncode == 0 and any(line.strip() and line.strip() != "--" for line in lines[1:])
+        scan = run(["nmcli", "-t", "-f", "SSID", "device", "wifi", "list", "ifname", "wlan0", "--rescan", "no"])
+        networks = str(len({line for line in scan.stdout.splitlines() if line and line != "--"})) if scan.returncode == 0 else "unknown"
+        print(f"Wi-Fi diagnostic: wlan0 state={state}; IPv4 assigned={has_address}; cached visible SSIDs={networks}.", flush=True)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        print(f"Wi-Fi diagnostic unavailable: {type(error).__name__}.", flush=True)
+
+
 def recover_tailscale(failures: int) -> None:
     if failures == 2 or failures % 5 == 0:
         print(f"Tailscale unavailable for {failures} checks; restarting tailscaled.", flush=True)
         run(["systemctl", "restart", "tailscaled.service"])
+
+
+def wifi_needs_reboot() -> bool:
+    """Only count a Wi-Fi failure while the radio is meant to be on."""
+    try:
+        radio = run(["nmcli", "radio", "wifi"])
+        if radio.returncode or radio.stdout.strip() != "enabled":
+            return False
+        device = run(["nmcli", "-g", "GENERAL.STATE", "device", "show", "wlan0"])
+        if device.returncode:
+            return not Path("/sys/class/net/wlan0").exists()
+        match = re.match(r"^(\d+)\b", device.stdout.strip())
+        return bool(match and int(match.group(1)) in (20, 30, 120))
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def reboot_once(latch: Path = REBOOT_LATCH) -> None:
+    try:
+        latch.parent.mkdir(parents=True, exist_ok=True)
+        latch.touch(exist_ok=False)
+    except FileExistsError:
+        return
+    except OSError as error:
+        print(f"Wi-Fi reboot skipped: could not save reboot guard ({error}).", flush=True)
+        return
+    print("Wi-Fi still unavailable after recovery attempts; requesting one reboot.", flush=True)
+    result = run(["systemctl", "--no-block", "reboot"])
+    if result.returncode:
+        print(f"Wi-Fi recovery reboot request failed ({result.returncode}).", flush=True)
+
+
+def clear_reboot_guard() -> None:
+    try:
+        device = run(["nmcli", "-g", "GENERAL.STATE", "device", "show", "wlan0"])
+        if device.returncode == 0 and re.match(r"^100\b", device.stdout.strip()):
+            REBOOT_LATCH.unlink(missing_ok=True)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        print(f"Wi-Fi reboot guard retained: {type(error).__name__}.", flush=True)
 
 
 def main() -> None:
@@ -91,10 +153,17 @@ def main() -> None:
         state["network_failures"] += 1
         state["tailscale_failures"] = 0
         recover_network(state["network_failures"])
+        reboot_enabled = REBOOT_OPT_IN.is_file()
+        state["wifi_failures"] = state["wifi_failures"] + 1 if reboot_enabled and wifi_needs_reboot() else 0
         save_state(state)
+        if state["wifi_failures"] >= WIFI_REBOOT_FAILURES:
+            reboot_once()
         return
 
     state["network_failures"] = 0
+    state["wifi_failures"] = 0
+    if REBOOT_OPT_IN.is_file():
+        clear_reboot_guard()
     if tailscale_online():
         state["tailscale_failures"] = 0
     else:
