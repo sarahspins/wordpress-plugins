@@ -1037,8 +1037,10 @@ def display_page(output: str, assignment: dict, revision: int) -> bytes:
             content = (
                 f'<div class="web-frame" hidden><iframe data-source="{source}" title="{label}" allow="autoplay; fullscreen"></iframe></div>'
                 '<div class="offline-schedule"><header><img src="/assets/ice-and-field-logo-white.svg" alt="Ice &amp; Field">'
-                '<div><h1>Today’s Schedule</h1><p data-schedule-status>Connecting to the schedule…</p></div></header>'
-                '<div data-schedule-content></div></div>'
+                '<h1>Today’s Schedule</h1><div class="schedule-clock"><strong data-schedule-clock></strong>'
+                '<span data-schedule-date></span></div></header>'
+                '<main data-schedule-content></main>'
+                '<footer data-schedule-status>Connecting to the schedule…</footer></div>'
                 '<script defer src="/assets/offline-schedule.js"></script>'
                 '<link rel="stylesheet" href="/assets/offline-schedule.css">'
             )

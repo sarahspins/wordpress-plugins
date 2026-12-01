@@ -27,13 +27,44 @@
         return node;
     }
 
+    function updateClock() {
+        const timeZone = snapshot?.timezone || 'America/Chicago';
+        const now = new Date();
+        panel.querySelector('[data-schedule-clock]').textContent = now.toLocaleTimeString('en-US', {
+            timeZone, hour: 'numeric', minute: '2-digit', hour12: true
+        });
+        panel.querySelector('[data-schedule-date]').textContent = now.toLocaleDateString('en-US', {
+            timeZone, weekday: 'long', month: 'long', day: 'numeric'
+        });
+    }
+
+    function renderGroup(column, heading, events, kind) {
+        if (!events.length) return;
+        const group = document.createElement('div');
+        group.className = 'schedule-group ' + kind;
+        column.append(group);
+        append(group, 'h3', heading);
+        for (const event of events) {
+            const row = document.createElement('article');
+            group.append(row);
+            const times = append(row, 'div', '');
+            append(times, 'strong', event.startLabel || '');
+            if (event.endLabel) append(times, 'small', 'to ' + event.endLabel);
+            append(row, 'strong', event.title || 'Rink event');
+        }
+    }
+
     function showFallback() {
         frame.parentElement.hidden = true;
         panel.hidden = false;
         content.replaceChildren();
         if (!snapshot?.day || snapshot.day.date !== today(snapshot.timezone)) {
-            status.textContent = attempted ? 'Schedule temporarily unavailable.' : 'Connecting to the schedule…';
-            if (attempted) append(content, 'p', 'Please check with the front desk.');
+            status.textContent = '';
+            const message = document.createElement('section');
+            message.className = 'schedule-message';
+            content.append(message);
+            append(message, 'h2', attempted ? 'Schedule temporarily unavailable' : 'Connecting to the schedule…');
+            if (attempted) append(message, 'p', 'Please check with the front desk.');
             return;
         }
         const updated = new Date(snapshot.updated);
@@ -42,25 +73,34 @@
         }) : '';
         status.textContent = 'Schedule may be out of date' + (time ? ' · Last updated ' + time : '');
         if (snapshot.day.closureLabel) {
-            append(content, 'h2', snapshot.day.closureLabel);
+            const message = append(content, 'section', '');
+            message.className = 'schedule-message';
+            append(message, 'h2', snapshot.day.closureLabel);
             return;
         }
         for (const rink of rinks) {
             const column = document.createElement('section');
             content.append(column);
-            append(column, 'h2', rink === 'gold' ? 'Gold Rink' : 'Silver Rink');
+            const body = append(column, 'div', '');
+            body.className = 'schedule-rink';
+            append(body, 'h2', rink === 'gold' ? 'Gold Rink' : 'Silver Rink');
+            const now = Date.now();
             const events = (Array.isArray(snapshot.day[rink]) ? snapshot.day[rink] : []).filter(event =>
-                event && Date.parse(event.end) > Date.now());
-            if (!events.length) append(column, 'p', 'No remaining events in the saved schedule.');
-            const pages = Math.ceil(events.length / 10);
-            const page = pages ? Math.floor(Date.now() / 15000) % pages : 0;
-            if (pages > 1) append(column, 'p', 'Page ' + (page + 1) + ' of ' + pages);
-            for (const event of events.slice(page * 10, (page + 1) * 10)) {
-                const row = document.createElement('article');
-                column.append(row);
-                append(row, 'span', [event.startLabel, event.endLabel].filter(Boolean).join(' – '));
-                append(row, 'strong', event.title || 'Rink event');
-            }
+                event && Date.parse(event.end) > now && Number.isFinite(Date.parse(event.start))
+                && !(String(event.eventTypeId) === 'c' && Number(event.startMinutes) === 0))
+                .sort((a, b) => Date.parse(a.start) - Date.parse(b.start));
+            if (!events.length) append(body, 'p', 'No remaining events in the saved schedule.');
+            const active = events.filter(event => Date.parse(event.start) <= now);
+            const upcoming = events.filter(event => Date.parse(event.start) > now);
+            const next = upcoming.filter(event => event.start === upcoming[0].start);
+            const later = upcoming.slice(next.length);
+            renderGroup(body, 'On Ice Now', active, 'is-now');
+            renderGroup(body, 'Up Next', next, 'is-next');
+            const pageSize = Math.max(1, 7 - active.length - next.length);
+            const pages = Math.ceil(later.length / pageSize);
+            const page = pages ? Math.floor(now / 15000) % pages : 0;
+            renderGroup(body, pages > 1 ? 'Later · ' + (page + 1) + ' of ' + pages : 'Later',
+                later.slice(page * pageSize, (page + 1) * pageSize), 'is-later');
         }
     }
 
@@ -110,9 +150,11 @@
     });
     window.addEventListener('online', checkConnection);
     showFallback();
+    updateClock();
     refreshSnapshot();
     checkConnection();
     window.setInterval(checkConnection, 30000);
     window.setInterval(refreshSnapshot, 60000);
+    window.setInterval(() => { if (!panel.hidden) updateClock(); }, 1000);
     window.setInterval(() => { if (!online) showFallback(); }, 15000);
 })();
