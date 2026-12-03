@@ -6,10 +6,7 @@
     const status = panel.querySelector('[data-schedule-status]');
     const content = panel.querySelector('[data-schedule-content]');
     const source = new URL(frame.dataset.source, location.href);
-    const names = [frame.title, source.pathname].join(' ').toLowerCase();
-    const hasGold = /\bgold\b/.test(names);
-    const hasSilver = /\bsilver\b/.test(names);
-    const rinks = hasGold === hasSilver ? ['gold', 'silver'] : [hasGold ? 'gold' : 'silver'];
+    const rinks = ['gold', 'silver'];
     let snapshot, online = false, checking = false, refreshing = false, attempted = false;
 
     function today(timezone) {
@@ -38,19 +35,22 @@
         });
     }
 
-    function renderGroup(column, heading, events, kind) {
+    function renderGroup(column, heading, events, kind, badge) {
         if (!events.length) return;
         const group = document.createElement('div');
         group.className = 'schedule-group ' + kind;
         column.append(group);
-        append(group, 'h3', heading);
+        if (heading) append(group, 'h3', heading);
         for (const event of events) {
             const row = document.createElement('article');
             group.append(row);
             const times = append(row, 'div', '');
             append(times, 'strong', event.startLabel || '');
             if (event.endLabel) append(times, 'small', 'to ' + event.endLabel);
-            append(row, 'strong', event.title || 'Rink event');
+            const details = append(row, 'div', '');
+            append(details, 'strong', event.title || 'Rink event');
+            if (event.lockerText) append(details, 'small', event.lockerText);
+            append(row, 'span', badge).className = 'schedule-badge';
         }
     }
 
@@ -71,7 +71,7 @@
         const time = Number.isFinite(updated.getTime()) ? updated.toLocaleString('en-US', {
             timeZone: snapshot.timezone, month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit'
         }) : '';
-        status.textContent = 'Schedule may be out of date' + (time ? ' · Last updated ' + time : '');
+        status.textContent = 'Saved schedule' + (time ? ' · Last updated ' + time : '');
         if (snapshot.day.closureLabel) {
             const message = append(content, 'section', '');
             message.className = 'schedule-message';
@@ -92,15 +92,15 @@
             if (!events.length) append(body, 'p', 'No remaining events in the saved schedule.');
             const active = events.filter(event => Date.parse(event.start) <= now);
             const upcoming = events.filter(event => Date.parse(event.start) > now);
-            const next = upcoming.filter(event => event.start === upcoming[0].start);
+            const next = upcoming.filter(event => Date.parse(event.start) - now <= 3600000);
             const later = upcoming.slice(next.length);
-            renderGroup(body, 'On Ice Now', active, 'is-now');
-            renderGroup(body, 'Up Next', next, 'is-next');
-            const pageSize = Math.max(1, 7 - active.length - next.length);
+            renderGroup(body, '', active, 'is-now', 'On Ice Now');
+            renderGroup(body, '', next, 'is-next', 'Up Next');
+            const pageSize = Math.max(1, 9 - active.length - next.length);
             const pages = Math.ceil(later.length / pageSize);
             const page = pages ? Math.floor(now / 15000) % pages : 0;
             renderGroup(body, pages > 1 ? 'Later · ' + (page + 1) + ' of ' + pages : 'Later',
-                later.slice(page * pageSize, (page + 1) * pageSize), 'is-later');
+                later.slice(page * pageSize, (page + 1) * pageSize), 'is-later', 'Later');
         }
     }
 

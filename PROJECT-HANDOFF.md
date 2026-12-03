@@ -27,6 +27,8 @@ Release 1.3 publishes the tested Rink Displays 2.8.25 field-availability calenda
 
 ## Current state
 
+- The updated offline TV layout follows the WordPress TV template's side-by-side Gold and Silver panels, time/title/status columns, colored row badges, and 60-minute Up Next window. It retains the saved-data timestamp and still needs a TV preview on Display 06.
+
 - The redesigned offline TV schedule is ready locally for Display 06 testing. It uses a WordPress-style header and clock, rink panels, pinned On Ice Now and Up Next rows, and rotating Later pages. The fallback still uses the public weekly cache and retains the saved-data timestamp.
 
 - Display 06 has the local Schedule-channel fallback and Wi-Fi diagnostics installed. A controlled radio-off test showed the cached Silver schedule and automatic return to the live schedule on reconnect. Offline reboot and real dropout recovery are still unverified. A staged opt-in watchdog update adds one guarded reboot after six consecutive failed Wi-Fi checks; the persistent guard clears after a healthy Wi-Fi connection.
