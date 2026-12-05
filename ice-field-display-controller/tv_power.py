@@ -28,6 +28,7 @@ DEFAULTS = {
     "cec_devices": "auto",
     "cec_device": "/dev/cec0",
     "poll_seconds": 60,
+    "input_refresh_seconds": 900,
 }
 
 
@@ -202,15 +203,18 @@ def send_cec_device(state: str, device: str) -> str:
             text=True,
         )
         matches = re.findall(r"(?im)^\s*([0-9a-f]\.[0-9a-f]\.[0-9a-f]\.[0-9a-f])\s*$", query.stdout)
-        if not matches:
-            print("HDMI-CEC warning: physical address could not be detected; TV woke without input selection.", flush=True)
-        else:
-            subprocess.run(
-                ["cec-ctl", "-d", device, "--active-source", f"phys-addr={matches[-1]}"],
-                check=True,
-                timeout=10,
-                stdout=subprocess.DEVNULL,
-            )
+        if not matches or matches[-1].lower() in {"f.f.f.f", "0.0.0.0"}:
+            raise OSError("No usable HDMI-CEC physical address for input selection")
+        sent = subprocess.run(
+            ["cec-ctl", "-d", device, "--active-source", f"phys-addr={matches[-1]}"],
+            check=True,
+            timeout=10,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        if re.search(r"\bTx,.*\b(?:error|nack|max retries)\b", sent.stdout, re.IGNORECASE):
+            raise OSError("HDMI-CEC active-source transmission failed")
     return cec_power_status(device)
 
 
@@ -218,15 +222,16 @@ def send_cec(state: str, config: dict) -> dict[str, str]:
     devices = cec_devices(config)
     if not devices:
         raise OSError("No HDMI-CEC adapters were found.")
-    expected = {"on", "to-on"} if state == "on" else {"standby", "to-standby"}
+    expected = {"on"} if state == "on" else {"standby", "to-standby"}
     attempts = 3 if state == "on" else 2
+    minimum_attempts = 2 if state == "on" else 1
     results = {}
     for device in devices:
         for attempt in range(attempts):
             try:
                 status = send_cec_device(state, device)
                 results[device] = status
-                if status in expected:
+                if attempt + 1 >= minimum_attempts and status in expected:
                     break
             except (OSError, subprocess.SubprocessError) as error:
                 results[device] = f"error: {error}"
@@ -284,6 +289,8 @@ def main() -> None:
     directory = state_directory()
     cache_path = directory / "weekly-schedule.json"
     last_scheduled_state = ""
+    manual_override = ""
+    last_input_request = 0.0
     next_fetch = 0.0
     payload = None
     while True:
@@ -313,6 +320,8 @@ def main() -> None:
         if state != last_scheduled_state:
             try:
                 results = send_cec(state, config)
+                manual_override = ""
+                last_input_request = time.monotonic()
                 detail = "no rink events" if window is None else f"{window[0].isoformat()} to {window[1].isoformat()}"
                 source = "fallback" if using_fallback else "rink schedule"
                 print(f"TV {state} requested from {source}: {detail}; CEC results: {results}", flush=True)
@@ -322,12 +331,30 @@ def main() -> None:
                 print(f"HDMI-CEC warning: {error}", flush=True)
         manual = read_manual_command(directory)
         if manual:
+            manual_override = manual
             try:
                 results = send_cec(manual, config)
+                last_input_request = time.monotonic()
                 print(f"TV {manual} requested manually from the management page; CEC results: {results}", flush=True)
                 write_status(directory, manual, "manual", "Manual override active until the next scheduled transition.", transition, results)
             except (OSError, subprocess.SubprocessError) as error:
                 print(f"HDMI-CEC manual-control warning: {error}", flush=True)
+        try:
+            interval = int(config["input_refresh_seconds"])
+        except (TypeError, ValueError):
+            interval = DEFAULTS["input_refresh_seconds"]
+        if (
+            interval > 0
+            and state == last_scheduled_state == "on"
+            and manual_override != "standby"
+            and time.monotonic() - last_input_request >= max(60, interval)
+        ):
+            try:
+                results = send_cec("on", config)
+                print(f"Scheduled HDMI input refresh: {results}", flush=True)
+            except (OSError, subprocess.SubprocessError) as error:
+                print(f"HDMI-CEC input refresh warning: {error}", flush=True)
+            last_input_request = time.monotonic()
         # This only checks a tiny local command file. Network schedule refreshes
         # remain independently limited to five-minute intervals above.
         time.sleep(1)

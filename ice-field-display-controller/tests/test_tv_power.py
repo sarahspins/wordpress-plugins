@@ -43,15 +43,15 @@ class TvPowerTests(unittest.TestCase):
             unittest.mock.Mock(stdout="Physical Address: 1.0.0.0\n1.0.0.0\n"),
             unittest.mock.Mock(stdout=""),
             unittest.mock.Mock(stdout="pwr-state: on\n"),
-        ]
+        ] * 2
         result = send_cec("on", {"cec_device": "/dev/cec0"})
         self.assertEqual({"/dev/cec0": "on"}, result)
-        self.assertEqual(5, run.call_count)
+        self.assertEqual(10, run.call_count)
         self.assertEqual(
             ["cec-ctl", "-d", "/dev/cec0", "--active-source", "phys-addr=1.0.0.0"],
             run.call_args_list[-2].args[0],
         )
-        sleep.assert_called_once_with(2)
+        self.assertEqual([2, 5, 2], [call.args[0] for call in sleep.call_args_list])
 
     @patch("tv_power.subprocess.run")
     def test_standby_does_not_change_input(self, run):

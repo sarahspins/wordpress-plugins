@@ -27,6 +27,8 @@ Release 1.3 publishes the tested Rink Displays 2.8.25 field-availability calenda
 
 ## Current state
 
+- Pi TV power reasserts the HDMI input every 15 minutes during scheduled wake hours, with two wake and input passes per check. Manual standby takes precedence until the next scheduled transition.
+
 - The updated offline TV layout follows the WordPress TV template's side-by-side Gold and Silver panels, time/title/status columns, colored row badges, and 60-minute Up Next window. It retains the saved-data timestamp and still needs a TV preview on Display 06.
 
 - The redesigned offline TV schedule is ready locally for Display 06 testing. It uses a WordPress-style header and clock, rink panels, pinned On Ice Now and Up Next rows, and rotating Later pages. The fallback still uses the public weekly cache and retains the saved-data timestamp.

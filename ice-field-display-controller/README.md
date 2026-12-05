@@ -4,9 +4,11 @@
 
 When HDMI-CEC is available, each display Pi keeps itself running and controls only the attached TV. It reads the public weekly schedule cache, wakes the TV 15 minutes before the earliest Gold or Silver rink event, and requests standby 15 minutes after the latest event ends. A valid day with no rink events stays off. If the current weekly cache cannot be read, the safe fallback window is 5:30 AM–11:00 PM.
 
-After waking, the Pi detects its own HDMI-CEC physical address and announces itself as the active source. This selects the correct Pi input on TVs that otherwise wake to a home screen or another input, without assuming that every installation uses the same HDMI port. All detected CEC adapters are controlled, so the dual-screen controller addresses both TVs while ordinary nodes address their single TV. Power state is checked after each command; wake is retried up to three times and standby up to twice when a TV ignores the first request.
+After waking, the Pi detects its own HDMI-CEC physical address and announces itself as the active source. Each adapter gets two wake and input passes with a power query after each, plus a third pass if the second reports a transmission error or the TV is still waking. Standby can retry once.
 
 LG TVs must have **SIMPLINK (HDMI-CEC)** enabled. The installer enables `ice-field-display-tv-power.service` automatically when `cec-ctl` and `/dev/cec0` are present. Settings can be overridden inside the `tv_power` object in `~/.local/share/ice-field-display-controller/sync.json`.
+
+During scheduled wake hours, the service reissues wake and active-source commands every 15 minutes so TVs can return to the Pi after an input change. The management page's manual standby override suppresses refreshes until the next scheduled transition. Set `input_refresh_seconds` to `0` to disable the refresh. TV power feedback does not confirm the selected input.
 
 ### Unattended connectivity recovery
 
