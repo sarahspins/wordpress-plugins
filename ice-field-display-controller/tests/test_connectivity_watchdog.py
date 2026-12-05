@@ -1,5 +1,7 @@
 import json
+import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -8,6 +10,21 @@ import connectivity_watchdog as watchdog
 
 
 class ConnectivityWatchdogTests(unittest.TestCase):
+    def test_wifi_reconnect_attempts_are_still_eligible_for_recovery(self):
+        for state, eligible in ((30, True), (50, True), (70, True), (100, False)):
+            with self.subTest(state=state), patch.object(watchdog, "run") as run:
+                run.side_effect = [
+                    unittest.mock.Mock(returncode=0, stdout="enabled\n"),
+                    unittest.mock.Mock(returncode=0, stdout=f"{state} (test)\n"),
+                ]
+                self.assertEqual(eligible, watchdog.wifi_needs_reboot())
+
+    def test_manually_disabled_wifi_does_not_qualify_for_reboot(self):
+        with patch.object(watchdog, "run") as run:
+            run.return_value = unittest.mock.Mock(returncode=0, stdout="disabled\n")
+            self.assertFalse(watchdog.wifi_needs_reboot())
+            run.assert_called_once()
+
     def test_state_round_trip(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "state.json"
@@ -17,20 +34,19 @@ class ConnectivityWatchdogTests(unittest.TestCase):
                 watchdog.load_state(path),
             )
 
-    def test_wifi_reboot_is_latched_until_wifi_recovers(self):
+    def test_wifi_reboot_cooldown_persists_and_expires(self):
         with tempfile.TemporaryDirectory() as directory:
             latch = Path(directory) / "attempted"
-            with patch.object(watchdog, "REBOOT_LATCH", latch), patch.object(watchdog, "run") as run:
+            with patch.object(watchdog, "run") as run:
                 run.return_value.returncode = 0
-                watchdog.reboot_once(latch)
-                watchdog.reboot_once(latch)
+                watchdog.request_wifi_reboot(latch)
+                watchdog.request_wifi_reboot(latch)
                 run.assert_called_once_with(["systemctl", "--no-block", "reboot"])
-                run.return_value.stdout = "30 (disconnected)"
-                watchdog.clear_reboot_guard()
-                self.assertTrue(latch.exists())
-                run.return_value.stdout = "100 (connected)"
-                watchdog.clear_reboot_guard()
-                self.assertFalse(latch.exists())
+                expired = time.time() - 3601
+                os.utime(latch, (expired, expired))
+                watchdog.request_wifi_reboot(latch)
+                watchdog.request_wifi_reboot(latch)
+                self.assertEqual(2, run.call_count)
 
     def test_tailscale_requires_running_and_online(self):
         with patch("connectivity_watchdog.run") as run:

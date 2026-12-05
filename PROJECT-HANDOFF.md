@@ -27,6 +27,8 @@ Release 1.3 publishes the tested Rink Displays 2.8.25 field-availability calenda
 
 ## Current state
 
+- The Pi Wi-Fi watchdog allows one recovery reboot per hour after six consecutive eligible failures. The cooldown survives reboot and reconnection. Root-owned fleet installation is pending.
+
 - Pi TV power reasserts the HDMI input every 15 minutes during scheduled wake hours, with two wake and input passes per check. Manual standby takes precedence until the next scheduled transition.
 
 - The updated offline TV layout follows the WordPress TV template's side-by-side Gold and Silver panels, time/title/status columns, colored row badges, and 60-minute Up Next window. It retains the saved-data timestamp and still needs a TV preview on Display 06.

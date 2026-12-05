@@ -3,10 +3,12 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import re
 import socket
 import subprocess
+import time
 from pathlib import Path
 
 
@@ -14,6 +16,7 @@ STATE_PATH = Path("/run/ice-field-display-connectivity-watchdog.json")
 REBOOT_OPT_IN = Path("/etc/ice-field-display/wifi-reboot-enabled")
 REBOOT_LATCH = Path("/var/lib/ice-field-display/wifi-reboot-attempted")
 WIFI_REBOOT_FAILURES = 6
+WIFI_REBOOT_COOLDOWN_SECONDS = 3600
 DISPLAY_PEERS = {
     "ice-and-field-display-01": "100.112.216.40",
     "ice-and-field-display-02": "100.73.25.2",
@@ -117,33 +120,28 @@ def wifi_needs_reboot() -> bool:
         if device.returncode:
             return not Path("/sys/class/net/wlan0").exists()
         match = re.match(r"^(\d+)\b", device.stdout.strip())
-        return bool(match and int(match.group(1)) in (20, 30, 120))
+        # NetworkManager cycles through these states while retrying an SSID.
+        # An in-progress retry is still disconnected and must not clear the count.
+        return bool(match and int(match.group(1)) in (20, 30, 40, 50, 60, 70, 80, 90, 120))
     except (OSError, subprocess.TimeoutExpired):
         return False
 
 
-def reboot_once(latch: Path = REBOOT_LATCH) -> None:
+def request_wifi_reboot(latch: Path = REBOOT_LATCH) -> None:
     try:
         latch.parent.mkdir(parents=True, exist_ok=True)
-        latch.touch(exist_ok=False)
-    except FileExistsError:
-        return
+        with latch.with_suffix(".lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if latch.exists() and time.time() - latch.stat().st_mtime < WIFI_REBOOT_COOLDOWN_SECONDS:
+                return
+            latch.touch()
     except OSError as error:
         print(f"Wi-Fi reboot skipped: could not save reboot guard ({error}).", flush=True)
         return
-    print("Wi-Fi still unavailable after recovery attempts; requesting one reboot.", flush=True)
+    print("Wi-Fi still unavailable after recovery attempts; requesting reboot (one-hour cooldown).", flush=True)
     result = run(["systemctl", "--no-block", "reboot"])
     if result.returncode:
         print(f"Wi-Fi recovery reboot request failed ({result.returncode}).", flush=True)
-
-
-def clear_reboot_guard() -> None:
-    try:
-        device = run(["nmcli", "-g", "GENERAL.STATE", "device", "show", "wlan0"])
-        if device.returncode == 0 and re.match(r"^100\b", device.stdout.strip()):
-            REBOOT_LATCH.unlink(missing_ok=True)
-    except (OSError, subprocess.TimeoutExpired) as error:
-        print(f"Wi-Fi reboot guard retained: {type(error).__name__}.", flush=True)
 
 
 def main() -> None:
@@ -152,18 +150,18 @@ def main() -> None:
     if not gateway_online(gateway):
         state["network_failures"] += 1
         state["tailscale_failures"] = 0
-        recover_network(state["network_failures"])
         reboot_enabled = REBOOT_OPT_IN.is_file()
         state["wifi_failures"] = state["wifi_failures"] + 1 if reboot_enabled and wifi_needs_reboot() else 0
         save_state(state)
+        if reboot_enabled and state["wifi_failures"]:
+            print(f"Wi-Fi reboot eligibility: {state['wifi_failures']} consecutive failed checks.", flush=True)
+        recover_network(state["network_failures"])
         if state["wifi_failures"] >= WIFI_REBOOT_FAILURES:
-            reboot_once()
+            request_wifi_reboot()
         return
 
     state["network_failures"] = 0
     state["wifi_failures"] = 0
-    if REBOOT_OPT_IN.is_file():
-        clear_reboot_guard()
     if tailscale_online():
         state["tailscale_failures"] = 0
     else:
