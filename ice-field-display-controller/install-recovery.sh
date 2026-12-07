@@ -28,7 +28,8 @@ MaxRetentionSec=14day
 EOF
 
 # Let systemd recover a completely frozen board. Network failures are handled
-# separately and never trigger an unattended reboot loop.
+# separately; the optional Wi-Fi reboot (/etc/ice-field-display/wifi-reboot-enabled)
+# is limited to one reboot per hour by connectivity_watchdog.py.
 if [ -e /dev/watchdog ] || [ -e /dev/watchdog0 ]; then
     install -d -m 0755 /etc/systemd/system.conf.d
     cat > /etc/systemd/system.conf.d/ice-field-display-watchdog.conf <<'EOF'

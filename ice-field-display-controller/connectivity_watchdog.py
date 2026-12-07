@@ -17,7 +17,11 @@ REBOOT_OPT_IN = Path("/etc/ice-field-display/wifi-reboot-enabled")
 REBOOT_LATCH = Path("/var/lib/ice-field-display/wifi-reboot-attempted")
 WIFI_REBOOT_FAILURES = 6
 WIFI_REBOOT_COOLDOWN_SECONDS = 3600
-DISPLAY_PEERS = {
+DISPLAY_HOST_PREFIX = "ice-and-field-display-"
+MAX_PEER_PROBES = 4
+# Used only when Tailscale's own peer list names no other display, for example
+# on a node whose coordination data has not loaded yet.
+FALLBACK_DISPLAY_PEERS = {
     "ice-and-field-display-01": "100.112.216.40",
     "ice-and-field-display-02": "100.73.25.2",
     "ice-and-field-display-03": "100.65.185.108",
@@ -52,12 +56,33 @@ def tailscale_online(hostname: str | None = None) -> bool:
     # Tailscale can retain a stale local "Online" state after Wi-Fi briefly
     # disconnects even though no other tailnet device can reach this node.
     # Require one real peer response before considering the overlay healthy.
-    local_hostname = hostname or socket.gethostname()
-    probes = [address for name, address in DISPLAY_PEERS.items() if name != local_hostname]
+    probes = display_peer_addresses(payload, hostname or socket.gethostname())
     return any(
         run(["tailscale", "ping", "-c", "1", "--timeout", "5s", address]).returncode == 0
         for address in probes
     )
+
+
+def display_peer_addresses(status: dict, local_hostname: str) -> list[str]:
+    """Other display nodes from Tailscale's peer list, reported-online first.
+
+    Reading the tailnet's own list means newly cloned displays are probed
+    without editing this file, and the check no longer depends on 01-03 alone.
+    """
+    peers = status.get("Peer") if isinstance(status.get("Peer"), dict) else {}
+    found = []
+    for peer in peers.values():
+        if not isinstance(peer, dict):
+            continue
+        name = str(peer.get("HostName", "")).lower()
+        if not name.startswith(DISPLAY_HOST_PREFIX) or name == local_hostname.lower():
+            continue
+        addresses = [str(item) for item in peer.get("TailscaleIPs", []) or [] if "." in str(item)]
+        if addresses:
+            found.append((not peer.get("Online", False), name, addresses[0]))
+    if found:
+        return [address for _offline, _name, address in sorted(found)][:MAX_PEER_PROBES]
+    return [address for name, address in FALLBACK_DISPLAY_PEERS.items() if name != local_hostname]
 
 
 def load_state(path: Path = STATE_PATH) -> dict[str, int]:
@@ -132,8 +157,16 @@ def request_wifi_reboot(latch: Path = REBOOT_LATCH) -> None:
         latch.parent.mkdir(parents=True, exist_ok=True)
         with latch.with_suffix(".lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            if latch.exists() and time.time() - latch.stat().st_mtime < WIFI_REBOOT_COOLDOWN_SECONDS:
-                return
+            if latch.exists():
+                elapsed = time.time() - latch.stat().st_mtime
+                if elapsed < 0:
+                    # The clock moved backwards (no RTC and no network time).
+                    # Restart the cooldown from the current clock rather than
+                    # blocking every future reboot or allowing one immediately.
+                    latch.touch()
+                    return
+                if elapsed < WIFI_REBOOT_COOLDOWN_SECONDS:
+                    return
             latch.touch()
     except OSError as error:
         print(f"Wi-Fi reboot skipped: could not save reboot guard ({error}).", flush=True)

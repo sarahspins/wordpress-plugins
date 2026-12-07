@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
-from tv_power import cec_devices, desired_state, event_window, fallback_window, next_transition, schedule_snapshot, schedule_url, send_cec, week_start
+from tv_power import cec_devices, cec_failed, desired_state, event_window, fallback_window, next_transition, schedule_snapshot, schedule_url, send_cec, week_start
 
 
 ZONE = ZoneInfo("America/Chicago")
@@ -119,6 +119,15 @@ class TvPowerTests(unittest.TestCase):
             dt.datetime(2026, 11, 12, 5, 30, tzinfo=ZONE),
             dt.datetime(2026, 11, 12, 23, 0, tzinfo=ZONE),
         ))
+
+
+class CecFailureTests(unittest.TestCase):
+    def test_all_adapter_errors_count_as_failure(self):
+        self.assertTrue(cec_failed({"/dev/cec0": "error: timeout", "/dev/cec1": "error: nack"}))
+        self.assertTrue(cec_failed({}))
+
+    def test_one_responding_adapter_is_not_a_failure(self):
+        self.assertFalse(cec_failed({"/dev/cec0": "error: timeout", "/dev/cec1": "standby"}))
 
 
 if __name__ == "__main__":

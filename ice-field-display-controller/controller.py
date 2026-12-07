@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import html
 import ipaddress
@@ -49,6 +50,90 @@ MAX_UPLOAD_BYTES = 8 * 1024 * 1024 * 1024
 STORAGE_RESERVE_BYTES = 1024 * 1024 * 1024
 FLEET_NODES_LOCK = threading.RLock()
 MEDIA_PUSH_DELAY_SECONDS = 300
+MASTER_FEED_URL = "http://100.112.216.40:8788/api/sync/manifest"
+CLOUD_API_BASE = "https://shows.iceandfield.com/wp-json/ice-field-display-cloud/v1"
+SYNC_DEFAULTS = {
+    "mode": "node",
+    "interval_seconds": 300,
+    "primary_manifest_url": MASTER_FEED_URL,
+    "cloud_manifest_url": f"{CLOUD_API_BASE}/manifest",
+    "cloud_api_base": CLOUD_API_BASE,
+    "cloud_username": "",
+    "cloud_application_password": "",
+}
+
+
+class FileLock:
+    """Reentrant lock shared by threads in this process and by other processes.
+
+    The controller, fleet sync service, and personalization helper are separate
+    programs that read-modify-write the same JSON files, so a thread lock alone
+    cannot stop one of them from saving over another's change.
+    """
+
+    def __init__(self, path: Path):
+        self.path = path
+        self._thread_lock = threading.RLock()
+        self._depth = 0
+        self._handle = None
+
+    def __enter__(self) -> "FileLock":
+        self._thread_lock.acquire()
+        if self._depth == 0:
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                self._handle = self.path.open("a")
+                fcntl.flock(self._handle, fcntl.LOCK_EX)
+            except BaseException:
+                if self._handle is not None:
+                    self._handle.close()
+                    self._handle = None
+                self._thread_lock.release()
+                raise
+        self._depth += 1
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self._depth -= 1
+        if self._depth == 0 and self._handle is not None:
+            fcntl.flock(self._handle, fcntl.LOCK_UN)
+            self._handle.close()
+            self._handle = None
+        self._thread_lock.release()
+
+
+def write_json_atomic(path: Path, value: object, *, indent: int | None = None, mode: int | None = None, durable: bool = False) -> None:
+    """Replace a JSON file in one step so readers never see a partial write."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=f".{path.stem}-", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            if indent is None:
+                json.dump(value, handle, separators=(",", ":"), sort_keys=True)
+            else:
+                json.dump(value, handle, indent=indent, sort_keys=True)
+            handle.write("\n")
+            if durable:
+                handle.flush()
+                os.fsync(handle.fileno())
+        if mode is not None:
+            os.chmod(temporary, mode)
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def screen_summaries(state: dict) -> list[dict]:
+    """Describe this device's screens for fleet status and master check-ins."""
+    takeovers = state.get("takeovers", {}) if isinstance(state.get("takeovers"), dict) else {}
+    return [
+        {"output": str(output), "name": str(assignment.get("label", output)),
+         "channel": str(assignment.get("channel", "")), "kind": str(assignment.get("kind", "standby")),
+         "takeover": dict(takeovers.get(output, {}))}
+        for output, assignment in state.get("assignments", {}).items()
+        if isinstance(assignment, dict)
+    ]
 
 
 def state_directory() -> Path:
@@ -123,15 +208,7 @@ def record_fleet_node(payload: dict, address: str, path: Path | None = None) -> 
             "screens": screens,
         }
         nodes[hostname] = node
-        fd, temporary = tempfile.mkstemp(prefix="fleet-nodes-", suffix=".json", dir=target.parent)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(saved, handle, separators=(",", ":"), sort_keys=True)
-                handle.write("\n")
-            os.replace(temporary, target)
-        finally:
-            if os.path.exists(temporary):
-                os.unlink(temporary)
+        write_json_atomic(target, saved)
     return node
 
 
@@ -149,13 +226,7 @@ def master_fleet_node(store: "StateStore", primary_url: str = "") -> dict:
         "revision": int(state.get("revision", 0)),
         "last_updated": updated,
         "role": "master",
-        "screens": [
-            {"output": str(output), "name": str(assignment.get("label", output)),
-             "channel": str(assignment.get("channel", "")), "kind": str(assignment.get("kind", "standby")),
-             "takeover": dict(state.get("takeovers", {}).get(output, {}))}
-            for output, assignment in state.get("assignments", {}).items()
-            if isinstance(assignment, dict)
-        ],
+        "screens": screen_summaries(state),
     }
 
 
@@ -175,13 +246,7 @@ def local_fleet_node(store: "StateStore", config: dict | None = None) -> dict:
         "last_updated": updated,
         "role": "node",
         "master_address": urlparse(str(config.get("primary_manifest_url", ""))).hostname or "Display 01",
-        "screens": [
-            {"output": str(output), "name": str(assignment.get("label", output)),
-             "channel": str(assignment.get("channel", "")), "kind": str(assignment.get("kind", "standby")),
-             "takeover": dict(state.get("takeovers", {}).get(output, {}))}
-            for output, assignment in state.get("assignments", {}).items()
-            if isinstance(assignment, dict)
-        ],
+        "screens": screen_summaries(state),
     }
 
 
@@ -275,7 +340,8 @@ def fleet_node(hostname: str) -> dict | None:
     return next((node for node in load_fleet_nodes() if node.get("hostname") == hostname), None)
 
 
-def update_fleet_screen_assignment(hostname: str, output: str, channel: str, path: Path | None = None) -> None:
+def update_fleet_screen(hostname: str, output: str, changes: dict, path: Path | None = None) -> None:
+    """Reflect a master-issued change immediately without faking a node check-in."""
     target = path or fleet_nodes_path()
     with FLEET_NODES_LOCK:
         try:
@@ -287,44 +353,17 @@ def update_fleet_screen_assignment(hostname: str, output: str, channel: str, pat
             return
         for screen in node.get("screens", []):
             if isinstance(screen, dict) and screen.get("output") == output:
-                screen["channel"] = channel
-                screen["kind"] = "standby"
+                screen.update(changes)
                 break
-        fd, temporary = tempfile.mkstemp(prefix="fleet-nodes-", suffix=".json", dir=target.parent)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(saved, handle, separators=(",", ":"), sort_keys=True)
-                handle.write("\n")
-            os.replace(temporary, target)
-        finally:
-            if os.path.exists(temporary):
-                os.unlink(temporary)
+        write_json_atomic(target, saved)
+
+
+def update_fleet_screen_assignment(hostname: str, output: str, channel: str, path: Path | None = None) -> None:
+    update_fleet_screen(hostname, output, {"channel": channel, "kind": "standby"}, path)
 
 
 def update_fleet_screen_takeover(hostname: str, output: str, takeover: dict, path: Path | None = None) -> None:
-    """Reflect a master-issued takeover immediately without faking a node check-in."""
-    target = path or fleet_nodes_path()
-    with FLEET_NODES_LOCK:
-        try:
-            saved = json.loads(target.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return
-        node = saved.get("nodes", {}).get(hostname)
-        if not isinstance(node, dict):
-            return
-        for screen in node.get("screens", []):
-            if isinstance(screen, dict) and screen.get("output") == output:
-                screen["takeover"] = dict(takeover)
-                break
-        fd, temporary = tempfile.mkstemp(prefix="fleet-nodes-", suffix=".json", dir=target.parent)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(saved, handle, separators=(",", ":"), sort_keys=True)
-                handle.write("\n")
-            os.replace(temporary, target)
-        finally:
-            if os.path.exists(temporary):
-                os.unlink(temporary)
+    update_fleet_screen(hostname, output, {"takeover": dict(takeover)}, path)
 
 
 def request_node_assignment(node: dict, output: str, channel: str, timeout: int = 5) -> None:
@@ -375,8 +414,8 @@ def request_node_takeover(node: dict, payload: dict, timeout: int = 20) -> None:
 class StateStore:
     def __init__(self, path: Path):
         self.path = path
-        self.lock = threading.RLock()
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.lock = FileLock(path.with_name(f".{path.name}.lock"))
 
     def default(self) -> dict:
         return {
@@ -414,18 +453,7 @@ class StateStore:
 
     def save(self, state: dict) -> None:
         with self.lock:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            fd, tmp_name = tempfile.mkstemp(prefix="state-", suffix=".json", dir=self.path.parent)
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                    json.dump(state, handle, indent=2, sort_keys=True)
-                    handle.write("\n")
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                os.replace(tmp_name, self.path)
-            finally:
-                if os.path.exists(tmp_name):
-                    os.unlink(tmp_name)
+            write_json_atomic(self.path, state, indent=2, durable=True)
 
     @staticmethod
     def validate_content(kind: str, source: str) -> tuple[str, str]:
@@ -471,17 +499,18 @@ class StateStore:
             raise ValueError("Invalid display channel.")
         kind, source = self.validate_content(kind, source) if not channel else ("standby", "")
         label = label.strip()[:80] or output
-        state = self.load()
-        state.setdefault("assignments", {})[output] = {
-            "kind": kind,
-            "source": source,
-            "label": label,
-            "channel": channel,
-            "updated_at": int(time.time()),
-        }
-        state["revision"] = int(state.get("revision", 0)) + 1
-        self.save(state)
-        return state
+        with self.lock:
+            state = self.load()
+            state.setdefault("assignments", {})[output] = {
+                "kind": kind,
+                "source": source,
+                "label": label,
+                "channel": channel,
+                "updated_at": int(time.time()),
+            }
+            state["revision"] = int(state.get("revision", 0)) + 1
+            self.save(state)
+            return state
 
     def schedule_takeover(self, output: str, kind: str, source: str, start_at: int, end_at: int) -> dict:
         if not OUTPUT_RE.fullmatch(output):
@@ -496,28 +525,30 @@ class StateStore:
             raise ValueError("The takeover must end in the future.")
         if end_at - start_at > 7 * 24 * 60 * 60:
             raise ValueError("A takeover cannot run longer than seven days.")
-        state = self.load()
-        if output not in state.get("assignments", {}):
-            raise ValueError("That screen is not registered on this display node.")
-        state.setdefault("takeovers", {})[output] = {
-            "kind": kind,
-            "source": source,
-            "start_at": start_at,
-            "end_at": end_at,
-            "updated_at": int(time.time()),
-        }
-        state["revision"] = int(state.get("revision", 0)) + 1
-        self.save(state)
-        return state
+        with self.lock:
+            state = self.load()
+            if output not in state.get("assignments", {}):
+                raise ValueError("That screen is not registered on this display node.")
+            state.setdefault("takeovers", {})[output] = {
+                "kind": kind,
+                "source": source,
+                "start_at": start_at,
+                "end_at": end_at,
+                "updated_at": int(time.time()),
+            }
+            state["revision"] = int(state.get("revision", 0)) + 1
+            self.save(state)
+            return state
 
     def cancel_takeover(self, output: str) -> dict:
         if not OUTPUT_RE.fullmatch(output):
             raise ValueError("Invalid output name.")
-        state = self.load()
-        state.setdefault("takeovers", {}).pop(output, None)
-        state["revision"] = int(state.get("revision", 0)) + 1
-        self.save(state)
-        return state
+        with self.lock:
+            state = self.load()
+            state.setdefault("takeovers", {}).pop(output, None)
+            state["revision"] = int(state.get("revision", 0)) + 1
+            self.save(state)
+            return state
 
     def save_channel(self, channel: str, kind: str, source: str) -> dict:
         if channel not in CHANNELS:
@@ -626,8 +657,8 @@ class MediaStore:
     def __init__(self, directory: Path):
         self.directory = directory
         self.index_path = directory / "media.json"
-        self.lock = threading.RLock()
         self.directory.mkdir(parents=True, exist_ok=True)
+        self.lock = FileLock(directory / ".media.json.lock")
 
     def _load(self) -> dict:
         with self.lock:
@@ -640,33 +671,24 @@ class MediaStore:
 
     def _save(self, index: dict) -> None:
         with self.lock:
-            fd, temp_name = tempfile.mkstemp(prefix="media-index-", suffix=".json", dir=self.directory)
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                    json.dump(index, handle, indent=2, sort_keys=True)
-                    handle.write("\n")
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                os.replace(temp_name, self.index_path)
-            finally:
-                if os.path.exists(temp_name):
-                    os.unlink(temp_name)
+            write_json_atomic(self.index_path, index, indent=2, durable=True)
 
     def list(self) -> list[dict]:
-        index = self._load()
-        items = []
-        changed = False
-        for media_id, item in list(index.get("items", {}).items()):
-            path = self.directory / item.get("stored_name", "")
-            if not path.is_file():
-                del index["items"][media_id]
-                changed = True
-                continue
-            item = dict(item)
-            item["url"] = f"/media/{media_id}"
-            items.append(item)
-        if changed:
-            self._save(index)
+        with self.lock:
+            index = self._load()
+            items = []
+            changed = False
+            for media_id, item in list(index.get("items", {}).items()):
+                path = self.directory / item.get("stored_name", "")
+                if not path.is_file():
+                    del index["items"][media_id]
+                    changed = True
+                    continue
+                item = dict(item)
+                item["url"] = f"/media/{media_id}"
+                items.append(item)
+            if changed:
+                self._save(index)
         return sorted(items, key=lambda item: item.get("uploaded_at", 0), reverse=True)
 
     def get(self, media_id: str) -> tuple[dict, Path] | None:
@@ -920,24 +942,17 @@ def tv_power_status() -> dict:
 def request_tv_power(action: str) -> None:
     if action not in {"on", "standby"}:
         raise ValueError("Choose TV on or TV off.")
-    directory = state_directory()
-    directory.mkdir(parents=True, exist_ok=True)
-    fd, temporary = tempfile.mkstemp(prefix="tv-power-command-", suffix=".json", dir=directory)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump({"action": action, "requested_at": int(time.time())}, handle)
-            handle.write("\n")
-        os.replace(temporary, directory / "tv-power-command.json")
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
+    write_json_atomic(state_directory() / "tv-power-command.json", {"action": action, "requested_at": int(time.time())})
 
 
 def load_sync_config(public: bool = False) -> dict:
+    config = dict(SYNC_DEFAULTS)
     try:
-        config = json.loads(sync_config_path().read_text(encoding="utf-8"))
+        saved = json.loads(sync_config_path().read_text(encoding="utf-8"))
+        if isinstance(saved, dict):
+            config.update(saved)
     except (OSError, json.JSONDecodeError):
-        config = {"mode": "node", "interval_seconds": 300}
+        pass
     if public:
         config = dict(config)
         config["cloud_password_set"] = bool(config.pop("cloud_application_password", ""))
@@ -964,18 +979,7 @@ def save_sync_config(payload: dict) -> dict:
         value = config[key]
         if value and urlparse(value).scheme not in {"http", "https"}:
             raise ValueError("Synchronization addresses must begin with http:// or https://.")
-    path = sync_config_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temporary = tempfile.mkstemp(prefix="sync-config-", suffix=".json", dir=path.parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(config, handle, indent=2, sort_keys=True)
-            handle.write("\n")
-        os.chmod(temporary, 0o600)
-        os.replace(temporary, path)
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
+    write_json_atomic(sync_config_path(), config, indent=2, mode=0o600)
     return load_sync_config(public=True)
 
 
@@ -1464,22 +1468,23 @@ class Handler(BaseHTTPRequestHandler):
                 length = min(int(self.headers.get("Content-Length", "0")), 32_768)
                 payload = json.loads(self.rfile.read(length).decode("utf-8"))
                 item = self.media.update_schedule(str(payload.get("id", "")), str(payload.get("start", "")), str(payload.get("end", "")))
-                state = self.store.load()
-                changed = False
-                for content in state.get("channels", {}).values():
-                    if content.get("kind") != "slideshow":
-                        continue
-                    settings = json.loads(content.get("source", "{}"))
-                    content_changed = False
-                    for slide in settings.get("slides", []):
-                        if isinstance(slide, dict) and slide.get("source") == item["url"]:
-                            slide["start"], slide["end"] = item["start"], item["end"]
-                            content_changed = changed = True
-                    if content_changed:
-                        content["source"] = json.dumps(settings, separators=(",", ":"))
-                if changed:
-                    state["revision"] = int(state.get("revision", 0)) + 1
-                    self.store.save(state)
+                with self.store.lock:
+                    state = self.store.load()
+                    changed = False
+                    for content in state.get("channels", {}).values():
+                        if content.get("kind") != "slideshow":
+                            continue
+                        settings = json.loads(content.get("source", "{}"))
+                        content_changed = False
+                        for slide in settings.get("slides", []):
+                            if isinstance(slide, dict) and slide.get("source") == item["url"]:
+                                slide["start"], slide["end"] = item["start"], item["end"]
+                                content_changed = changed = True
+                        if content_changed:
+                            content["source"] = json.dumps(settings, separators=(",", ":"))
+                    if changed:
+                        state["revision"] = int(state.get("revision", 0)) + 1
+                        self.store.save(state)
                 self.send_bytes(json_bytes({"ok": True, "media": item, "revision": state.get("revision", 0)}), "application/json")
             except (ValueError, TypeError, json.JSONDecodeError) as error:
                 self.send_bytes(json_bytes({"ok": False, "error": str(error)}), "application/json", HTTPStatus.BAD_REQUEST)

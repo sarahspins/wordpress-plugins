@@ -16,7 +16,8 @@ if [ ! -e "$SYNC_CONFIG" ]; then
     case "$(hostname)" in
         ice-and-field-display-01) SYNC_MODE=controller ;;
     esac
-    printf '{\n  "mode": "%s",\n  "interval_seconds": 300,\n  "primary_manifest_url": "http://100.112.216.40:8788/api/sync/manifest",\n  "cloud_manifest_url": "https://shows.iceandfield.com/wp-json/ice-field-display-cloud/v1/manifest",\n  "cloud_api_base": "https://shows.iceandfield.com/wp-json/ice-field-display-cloud/v1",\n  "cloud_username": "",\n  "cloud_application_password": ""\n}\n' "$SYNC_MODE" > "$SYNC_CONFIG"
+    # Addresses default to controller.SYNC_DEFAULTS; only the role is node-specific.
+    printf '{\n  "mode": "%s",\n  "interval_seconds": 300\n}\n' "$SYNC_MODE" > "$SYNC_CONFIG"
     chmod 600 "$SYNC_CONFIG"
 fi
 mkdir -p "$APP_DIR/assets"

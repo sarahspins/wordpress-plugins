@@ -69,6 +69,35 @@ class ConnectivityWatchdogTests(unittest.TestCase):
             run.side_effect = [status, failed_ping, failed_ping]
             self.assertFalse(watchdog.tailscale_online("ice-and-field-display-03"))
 
+    def test_peer_list_prefers_online_display_nodes(self):
+        status = {"Peer": {
+            "a": {"HostName": "ice-and-field-display-07", "TailscaleIPs": ["100.1.1.7", "fd7a::7"], "Online": False},
+            "b": {"HostName": "ice-and-field-display-06", "TailscaleIPs": ["100.1.1.6"], "Online": True},
+            "c": {"HostName": "sarahs-macbook", "TailscaleIPs": ["100.1.1.9"], "Online": True},
+            "d": {"HostName": "ice-and-field-display-05", "TailscaleIPs": ["100.1.1.5"], "Online": True},
+        }}
+        self.assertEqual(
+            ["100.1.1.6", "100.1.1.7"],
+            watchdog.display_peer_addresses(status, "ice-and-field-display-05"),
+        )
+
+    def test_peer_list_falls_back_when_tailnet_lists_no_displays(self):
+        self.assertEqual(
+            ["100.112.216.40", "100.65.185.108"],
+            watchdog.display_peer_addresses({"Peer": {}}, "ice-and-field-display-02"),
+        )
+
+    def test_backwards_clock_restarts_cooldown_without_rebooting(self):
+        with tempfile.TemporaryDirectory() as directory:
+            latch = Path(directory) / "attempted"
+            latch.touch()
+            future = time.time() + 86_400
+            os.utime(latch, (future, future))
+            with patch.object(watchdog, "run") as run:
+                watchdog.request_wifi_reboot(latch)
+                run.assert_not_called()
+            self.assertLess(latch.stat().st_mtime, future)
+
     def test_tailscale_rejects_offline_self_status_without_peer_probe(self):
         with patch("connectivity_watchdog.run") as run:
             run.return_value = unittest.mock.Mock(

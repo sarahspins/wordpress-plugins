@@ -1,6 +1,9 @@
 import hashlib
 import io
 import json
+import os
+import subprocess
+import time
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -10,7 +13,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from controller import MediaStore, StateStore
-from fleet_sync import apply_manifest, heartbeat_url, publish_fleet_status, slideshow_feed_url, sync_wordpress_slideshow
+from fleet_sync import apply_manifest, heartbeat_url, prune_retired_media, publish_fleet_status, slideshow_feed_url, sync_wordpress_slideshow
 
 
 class FleetSyncTests(unittest.TestCase):
@@ -39,6 +42,71 @@ class FleetSyncTests(unittest.TestCase):
             self.assertEqual("Lobby", state["assignments"]["HDMI-1"]["label"])
             self.assertEqual("https://example.com/tv/", state["channels"]["schedule"]["source"])
             self.assertEqual(22, state["last_sync"]["revision"])
+
+    def test_takeover_saved_during_media_download_survives_sync(self):
+        """The controller can save while the sync service is still downloading."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = StateStore(root / "state.json")
+            media = MediaStore(root / "media")
+            store.assign("HDMI-1", "standby", "", "Lobby", "schedule")
+            payload = b"\x89PNG\r\n\x1a\ntakeover"
+            digest = hashlib.sha256(payload).hexdigest()
+            media_id = "a" * 32
+            manifest = {
+                "schema": 1, "revision": 40, "channels": store.load()["channels"],
+                "media": [{"id": media_id, "file": f"{digest}.png", "sha256": digest, "size": len(payload),
+                           "name": "slide.png", "kind": "image", "content_type": "image/png"}],
+            }
+
+            def slow_download(_url, destination, _digest, _size):
+                destination.write_bytes(payload)
+                # A separate controller process saves a takeover mid-download.
+                controller_store = StateStore(root / "state.json")
+                now = int(time.time())
+                controller_store.schedule_takeover("HDMI-1", "image", f"/media/{media_id}", now, now + 600)
+
+            with patch("fleet_sync.download_verified", side_effect=slow_download):
+                apply_manifest("http://100.1.2.3:8788/api/sync/manifest", manifest, store, media)
+            state = store.load()
+            self.assertIn("HDMI-1", state["takeovers"])
+            self.assertEqual(40, state["last_sync"]["revision"])
+            self.assertIsNotNone(media.get(media_id))
+
+    def test_state_lock_is_shared_between_processes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = StateStore(root / "state.json")
+            holder = subprocess.Popen(
+                [sys.executable, "-c",
+                 "import sys, time; sys.path.insert(0, sys.argv[1]);"
+                 "from controller import StateStore; from pathlib import Path;"
+                 "s = StateStore(Path(sys.argv[2]));"
+                 "s.lock.__enter__(); print('locked', flush=True); time.sleep(0.6)",
+                 str(Path(__file__).resolve().parents[1]), str(root / "state.json")],
+                stdout=subprocess.PIPE, text=True,
+            )
+            try:
+                self.assertEqual("locked", holder.stdout.readline().strip())
+                started = time.monotonic()
+                with store.lock:
+                    waited = time.monotonic() - started
+                self.assertGreater(waited, 0.3)
+            finally:
+                holder.wait(timeout=5)
+                holder.stdout.close()
+
+    def test_retired_media_is_pruned_after_thirty_days(self):
+        with tempfile.TemporaryDirectory() as directory:
+            retired = Path(directory)
+            old, recent = retired / "old.png", retired / "recent.png"
+            old.write_bytes(b"x")
+            recent.write_bytes(b"y")
+            expired = time.time() - 31 * 86_400
+            os.utime(old, (expired, expired))
+            self.assertEqual(1, prune_retired_media(retired))
+            self.assertFalse(old.exists())
+            self.assertTrue(recent.exists())
 
     def test_controller_manifest_uses_checksum_object_names(self):
         with tempfile.TemporaryDirectory() as directory:

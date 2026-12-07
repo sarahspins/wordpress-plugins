@@ -101,5 +101,16 @@ class WaylandConfigurationTests(unittest.TestCase):
         )
 
 
+    @patch.dict("agent.os.environ", {"IFDC_WAYLAND_MODE": "1920x1080", "IFDC_WAYLAND_RATE": "30"})
+    @patch("agent.subprocess.run")
+    def test_output_without_requested_mode_still_starts(self, run):
+        run.side_effect = [
+            Result(stdout='''HDMI-A-1 "Old monitor"\n  Modes:\n    1280x1024 px, 60.000000 Hz (current)\n'''),
+            Result(stdout='''HDMI-A-1 "Old monitor"\n  Enabled: yes\n  Modes:\n    1280x1024 px, 60.000000 Hz (current)\n  Position: 0,0\n'''),
+            Result(),
+        ]
+        self.assertTrue(agent.configure_wayland_signage())
+        self.assertEqual(["wlr-randr", "--output", "HDMI-A-1", "--pos", "0,0"], run.call_args_list[-1].args[0])
+
 if __name__ == "__main__":
     unittest.main()

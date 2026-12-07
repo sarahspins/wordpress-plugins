@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -14,16 +15,23 @@ from pathlib import Path
 from urllib.parse import quote
 from urllib.request import urlopen
 
-from controller import detect_outputs
+from controller import detect_outputs, detect_wayland_outputs
 
 CONTROLLER = os.environ.get("IFDC_CONTROLLER_URL", "http://127.0.0.1:8787")
 POLL_SECONDS = 5
+RELAYOUT_SECONDS = 60
 processes: dict[str, tuple[subprocess.Popen, tuple]] = {}
 last_revision: int | None = None
 hide_cursor_at = 0.0
 
 
 def configure_wayland_signage() -> bool:
+    """Arrange Wayland outputs side by side at the requested signage mode.
+
+    Returns False only when no output can be found yet. An output that does not
+    offer the requested mode keeps its current mode, so a display is never left
+    blank merely because a preferred resolution is unavailable.
+    """
     mode = os.environ.get("IFDC_WAYLAND_MODE", "").strip()
     rate = os.environ.get("IFDC_WAYLAND_RATE", "").strip()
     if not mode:
@@ -47,12 +55,21 @@ def configure_wayland_signage() -> bool:
                 available.append(match.group(2))
         if current_name:
             outputs.append((current_name, available))
-        if not outputs or any(not rates for _name, rates in outputs):
+        if not outputs:
             return False
         width = int(mode.split("x", 1)[0])
+        current_widths = (
+            {item["name"]: item["width"] for item in detect_wayland_outputs()}
+            if any(not rates for _name, rates in outputs) else {}
+        )
         command = ["wlr-randr"]
         x = 0
         for output, rates in outputs:
+            if not rates:
+                print(f"{output} does not offer {mode}; keeping its current mode.", file=sys.stderr, flush=True)
+                command.extend(["--output", output, "--pos", f"{x},0"])
+                x += current_widths.get(output) or width
+                continue
             chosen = rates[0]
             if rate:
                 chosen = min(rates, key=lambda item: abs(float(item) - float(rate)))
@@ -60,7 +77,7 @@ def configure_wayland_signage() -> bool:
             x += width
         requested = subprocess.run(command, timeout=12, check=False)
         if requested.returncode != 0:
-            print(f"Could not apply the requested Wayland signage layout; retaining the active layout.", file=sys.stderr, flush=True)
+            print("Could not apply the requested Wayland signage layout; retaining the active layout.", file=sys.stderr, flush=True)
         print(f"Wayland signage configuration completed for {len(outputs)} output(s).", flush=True)
         return True
     except (OSError, ValueError, subprocess.SubprocessError):
@@ -137,7 +154,6 @@ def controller_revision() -> int | None:
         with urlopen(f"{CONTROLLER}/api/revision", timeout=1) as response:
             if response.status != 200:
                 return None
-            import json
             return int(json.loads(response.read().decode("utf-8")).get("revision", 0))
     except (OSError, ValueError):
         return None
@@ -222,6 +238,7 @@ def stop_all(*_args: object) -> None:
 def main() -> None:
     global last_revision, hide_cursor_at
     display_configured = False
+    last_relayout = 0.0
     signal.signal(signal.SIGTERM, stop_all)
     signal.signal(signal.SIGINT, stop_all)
     while True:
@@ -250,8 +267,12 @@ def main() -> None:
                 if (output["width"], output["height"], output["x"], output["y"]) != (desired_width, desired_height, expected_x, 0):
                     layout_wrong = True
                 expected_x += desired_width
-            if layout_wrong and configure_wayland_signage():
-                outputs = detect_outputs()
+            # TV wake can renegotiate 4K, so reassert the layout, but at most
+            # once a minute in case an output can never match the request.
+            if layout_wrong and time.monotonic() - last_relayout >= RELAYOUT_SECONDS:
+                last_relayout = time.monotonic()
+                if configure_wayland_signage():
+                    outputs = detect_outputs()
         force_x11 = bool(os.environ.get("WAYLAND_DISPLAY") and os.environ.get("DISPLAY") and len(outputs) > 1)
         active_names = {output["name"] for output in outputs}
         for name in list(processes):

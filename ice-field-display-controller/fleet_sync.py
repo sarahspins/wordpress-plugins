@@ -16,28 +16,24 @@ from pathlib import Path
 from urllib.parse import urljoin, urlparse
 from urllib.request import Request, urlopen
 
-from controller import CHANNELS, MediaStore, StateStore, load_fleet_nodes, master_fleet_node, state_directory
+from controller import (
+    CHANNELS,
+    MediaStore,
+    StateStore,
+    load_fleet_nodes,
+    load_sync_config,
+    master_fleet_node,
+    screen_summaries,
+    state_directory,
+)
 
-DEFAULTS = {
-    "mode": "node",
-    "primary_manifest_url": "http://100.112.216.40:8788/api/sync/manifest",
-    "cloud_manifest_url": "https://shows.iceandfield.com/wp-json/ice-field-display-cloud/v1/manifest",
-    "cloud_api_base": "https://shows.iceandfield.com/wp-json/ice-field-display-cloud/v1",
-    "cloud_username": "",
-    "cloud_application_password": "",
-    "interval_seconds": 300,
-}
+# Media no longer listed by the master is kept this long before it is deleted,
+# so an accidental removal on display 01 can still be recovered from a node.
+RETIRED_MEDIA_DAYS = 30
 
 
 def load_config() -> dict:
-    config = dict(DEFAULTS)
-    try:
-        saved = json.loads((state_directory() / "sync.json").read_text(encoding="utf-8"))
-        if isinstance(saved, dict):
-            config.update(saved)
-    except (OSError, json.JSONDecodeError):
-        pass
-    return config
+    return load_sync_config()
 
 
 def fetch_json(url: str, timeout: int = 15) -> dict:
@@ -122,32 +118,11 @@ def download_verified(url: str, destination: Path, digest: str, expected_size: i
             os.unlink(temporary)
 
 
-def apply_manifest(manifest_url: str, manifest: dict, store: StateStore, media: MediaStore) -> bool:
-    validate_manifest(manifest)
-    state = store.load()
-    index = media._load()
-    items = index.setdefault("items", {})
-    remote_ids = {str(item["id"]) for item in manifest["media"]}
-    for remote in manifest["media"]:
-        media_id = str(remote["id"])
-        suffix = Path(str(remote["file"])).suffix.lower()
-        stored_name = f"{media_id}{suffix}"
-        destination = media.directory / stored_name
-        local = items.get(media_id, {})
-        verified_local = (
-            destination.is_file()
-            and destination.stat().st_size == int(remote.get("size", 0))
-            and local.get("sha256") == remote["sha256"]
-            and local.get("stored_name") == stored_name
-        )
-        if not verified_local:
-            download_verified(object_url(manifest_url, manifest, remote), destination, remote["sha256"], int(remote.get("size", 0)))
-        items[media_id] = {key: remote.get(key, "") for key in (
-            "id", "name", "kind", "content_type", "size", "sha256", "uploaded_at", "start", "end", "title",
-        )} | {"stored_name": stored_name}
+def protected_media_ids(state: dict) -> set[str]:
+    """Media used by this node's own local (non-channel) screen assignments."""
     protected_ids = set()
     for assignment in state.get("assignments", {}).values():
-        if assignment.get("channel"):
+        if not isinstance(assignment, dict) or assignment.get("channel"):
             continue
         source = str(assignment.get("source", ""))
         if source.startswith("/media/"):
@@ -158,23 +133,76 @@ def apply_manifest(manifest_url: str, manifest: dict, store: StateStore, media: 
                 protected_ids.update(str(item if isinstance(item, str) else item.get("source", "")).removeprefix("/media/") for item in slides)
             except (json.JSONDecodeError, AttributeError):
                 pass
-    for media_id in set(items) - remote_ids - protected_ids:
-        stale = items.pop(media_id)
-        stale_path = media.directory / stale.get("stored_name", "missing")
-        if stale_path.is_file():
-            retired = media.directory.parent / "sync-retired"
-            retired.mkdir(parents=True, exist_ok=True)
-            destination = retired / stale_path.name
-            if not destination.exists():
-                os.replace(stale_path, destination)
-    media._save(index)
-    channels = {key: manifest["channels"].get(key, state.get("channels", {}).get(key, {})) for key in CHANNELS}
-    changed = channels != state.get("channels", {})
-    state["last_sync"] = {"source": manifest_url, "at": int(time.time()), "revision": int(manifest.get("revision", 0))}
-    if changed:
-        state["channels"] = channels
-        state["revision"] = int(state.get("revision", 0)) + 1
-    store.save(state)
+    return protected_ids
+
+
+def prune_retired_media(retired: Path, max_age_days: int = RETIRED_MEDIA_DAYS) -> int:
+    cutoff = time.time() - max_age_days * 86_400
+    removed = 0
+    try:
+        candidates = list(retired.iterdir())
+    except OSError:
+        return 0
+    for path in candidates:
+        try:
+            if path.is_file() and path.stat().st_mtime < cutoff:
+                path.unlink()
+                removed += 1
+        except OSError:
+            continue
+    return removed
+
+
+def apply_manifest(manifest_url: str, manifest: dict, store: StateStore, media: MediaStore) -> bool:
+    validate_manifest(manifest)
+
+    # Downloads can take minutes, so do them before taking the shared locks.
+    # The controller can keep saving assignments and takeovers meanwhile.
+    snapshot = media._load().get("items", {})
+    synced_items = {}
+    for remote in manifest["media"]:
+        media_id = str(remote["id"])
+        suffix = Path(str(remote["file"])).suffix.lower()
+        stored_name = f"{media_id}{suffix}"
+        destination = media.directory / stored_name
+        local = snapshot.get(media_id, {})
+        verified_local = (
+            destination.is_file()
+            and destination.stat().st_size == int(remote.get("size", 0))
+            and local.get("sha256") == remote["sha256"]
+            and local.get("stored_name") == stored_name
+        )
+        if not verified_local:
+            download_verified(object_url(manifest_url, manifest, remote), destination, remote["sha256"], int(remote.get("size", 0)))
+        synced_items[media_id] = {key: remote.get(key, "") for key in (
+            "id", "name", "kind", "content_type", "size", "sha256", "uploaded_at", "start", "end", "title",
+        )} | {"stored_name": stored_name}
+
+    retired = media.directory.parent / "sync-retired"
+    with store.lock, media.lock:
+        state = store.load()
+        index = media._load()
+        items = index.setdefault("items", {})
+        items.update(synced_items)
+        for media_id in set(items) - set(synced_items) - protected_media_ids(state):
+            stale = items.pop(media_id)
+            stale_path = media.directory / stale.get("stored_name", "missing")
+            if stale_path.is_file():
+                retired.mkdir(parents=True, exist_ok=True)
+                destination = retired / stale_path.name
+                if not destination.exists():
+                    os.replace(stale_path, destination)
+                    # Age retired files from when they were retired, not uploaded.
+                    os.utime(destination)
+        media._save(index)
+        channels = {key: manifest["channels"].get(key, state.get("channels", {}).get(key, {})) for key in CHANNELS}
+        changed = channels != state.get("channels", {})
+        state["last_sync"] = {"source": manifest_url, "at": int(time.time()), "revision": int(manifest.get("revision", 0))}
+        if changed:
+            state["channels"] = channels
+            state["revision"] = int(state.get("revision", 0)) + 1
+        store.save(state)
+    prune_retired_media(retired)
     return changed
 
 
@@ -188,16 +216,7 @@ def sync_node(config: dict, store: StateStore, media: MediaStore) -> str:
             apply_manifest(url, manifest, store, media)
             if url == config.get("primary_manifest_url"):
                 try:
-                    state = store.load()
-                    screens = [
-                        {"output": str(output), "name": str(assignment.get("label", output)),
-                         "channel": str(assignment.get("channel", "")),
-                         "kind": str(assignment.get("kind", "standby")),
-                         "takeover": dict(state.get("takeovers", {}).get(output, {}))}
-                        for output, assignment in state.get("assignments", {}).items()
-                        if isinstance(assignment, dict)
-                    ]
-                    report_heartbeat(url, int(manifest.get("revision", 0)), screens)
+                    report_heartbeat(url, int(manifest.get("revision", 0)), screen_summaries(store.load()))
                 except Exception as error:
                     print(f"Master node check-in warning: {error}", flush=True)
             return url
@@ -236,9 +255,7 @@ def import_slideshow_image(url: str, media: MediaStore) -> dict:
                 digest.update(chunk)
         existing = media.get_by_hash(digest.hexdigest())
         if existing:
-            item = dict(existing[0])
-            item.setdefault("id", existing[0].get("id", ""))
-            return item
+            return dict(existing[0])
         with open(temporary, "rb") as source:
             return media.upload(source, original_name, size)
     finally:
@@ -283,13 +300,14 @@ def sync_wordpress_slideshow(config: dict, store: StateStore, media: MediaStore)
         store.save_channel("video_for_screens", "slideshow", source)
     else:
         store.save_channel("video_for_screens", "standby", "")
-    state = store.load()
-    state["wordpress_slideshow"] = {
-        "revision": revision,
-        "at": int(time.time()),
-        "source": slideshow_feed_url(config),
-    }
-    store.save(state)
+    with store.lock:
+        state = store.load()
+        state["wordpress_slideshow"] = {
+            "revision": revision,
+            "at": int(time.time()),
+            "source": slideshow_feed_url(config),
+        }
+        store.save(state)
     return True
 
 
@@ -299,7 +317,10 @@ def upload_object(api_base: str, config: dict, item: dict, path: Path) -> None:
               f"Content-Type: {item['content_type']}\r\n\r\n").encode()
     suffix = f"\r\n--{boundary}--\r\n".encode()
     parsed = urlparse(f"{api_base.rstrip('/')}/objects/{item['sha256']}")
-    connection = http.client.HTTPSConnection(parsed.hostname, parsed.port or 443, timeout=180)
+    if parsed.scheme == "https":
+        connection = http.client.HTTPSConnection(parsed.hostname, parsed.port or 443, timeout=180)
+    else:
+        connection = http.client.HTTPConnection(parsed.hostname, parsed.port or 80, timeout=180)
     connection.putrequest("POST", parsed.path)
     connection.putheader("Authorization", authorization(config))
     connection.putheader("Content-Type", f"multipart/form-data; boundary={boundary}")
@@ -391,7 +412,11 @@ def main() -> None:
                     print(f"Cloud backup is current at revision {revision}", flush=True)
             except Exception as error:
                 print(f"Fleet synchronization warning: {error}", flush=True)
-            next_run = time.monotonic() + max(60, int(config.get("interval_seconds", 300)))
+            try:
+                interval = int(config.get("interval_seconds", 300))
+            except (TypeError, ValueError):
+                interval = 300
+            next_run = time.monotonic() + max(60, interval)
         time.sleep(5)
 
 

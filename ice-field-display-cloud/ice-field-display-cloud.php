@@ -2,7 +2,7 @@
 /*
 Plugin Name: Ice & Field Display Cloud
 Description: Authenticated cloud backup storage for Ice & Field Pi display content.
-Version: 0.3.0
+Version: 0.3.1
 Author: Ice & Field
 Requires at least: 6.4
 Requires PHP: 7.4
@@ -14,7 +14,8 @@ if (!defined('ABSPATH')) {
 }
 
 final class Ice_Field_Display_Cloud {
-    const VERSION = '0.3.0';
+    const VERSION = '0.3.1';
+    const OBJECT_RETENTION_SECONDS = DAY_IN_SECONDS;
     const REST_NAMESPACE = 'ice-field-display-cloud/v1';
     const MENU_SLUG = 'ifdc-cloud-storage';
     const MAX_MANIFEST_BYTES = 1048576;
@@ -272,11 +273,51 @@ final class Ice_Field_Display_Cloud {
             return new WP_Error('ifdc_manifest_publish', 'WordPress could not publish the display manifest.', array('status' => 500));
         }
         @chmod($paths['manifest'], 0644);
+        $pruned = self::prune_unreferenced_objects($paths);
         return new WP_REST_Response(array(
             'ok' => true,
+            'pruned_objects' => $pruned,
             'revision' => (int) $manifest['revision'],
             'manifest_url' => rest_url(self::REST_NAMESPACE . '/manifest'),
         ), 201);
+    }
+
+    /**
+     * Delete stored media that neither the current nor the previous manifest uses.
+     *
+     * The previous manifest is kept as a rollback point, so its media stays too.
+     * Files newer than a day are skipped in case the controller is partway
+     * through uploading objects for its next manifest.
+     */
+    private static function prune_unreferenced_objects($paths) {
+        $keep = array();
+        foreach (array($paths['manifest'], $paths['previous']) as $manifest_path) {
+            if (!is_file($manifest_path)) {
+                continue;
+            }
+            $manifest = json_decode((string) file_get_contents($manifest_path), true);
+            if (!is_array($manifest) || !is_array($manifest['media'] ?? null)) {
+                // An unreadable manifest means we cannot tell what is in use.
+                return 0;
+            }
+            foreach ($manifest['media'] as $item) {
+                if (is_array($item) && !empty($item['file'])) {
+                    $keep[sanitize_file_name((string) $item['file'])] = true;
+                }
+            }
+        }
+        $cutoff = time() - self::OBJECT_RETENTION_SECONDS;
+        $removed = 0;
+        foreach ((array) glob($paths['objects'] . '/*.*') as $file) {
+            $name = basename((string) $file);
+            if ($name === 'index.html' || isset($keep[$name]) || !preg_match('/^[a-f0-9]{64}\.(mp4|webm|png|jpe?g|webp)$/', $name)) {
+                continue;
+            }
+            if (is_file($file) && filemtime($file) < $cutoff && @unlink($file)) {
+                $removed++;
+            }
+        }
+        return $removed;
     }
 
     public static function rest_get_manifest() {
@@ -360,7 +401,7 @@ final class Ice_Field_Display_Cloud {
                 'url' => $base_url . rawurlencode((string) $media[$match[1]]['file']),
                 'starts_at' => is_array($slide) ? sanitize_text_field((string) ($slide['start'] ?? '')) : '',
                 'expires_at' => is_array($slide) ? sanitize_text_field((string) ($slide['end'] ?? '')) : '',
-                'name' => sanitize_text_field((string) ($media[$match[1]]['name'] ?? 'Slide image')),
+                'name' => sanitize_text_field((string) (($media[$match[1]]['title'] ?? '') ?: ($media[$match[1]]['name'] ?? 'Slide image'))),
             );
         }
         return array(

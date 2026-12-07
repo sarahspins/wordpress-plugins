@@ -72,7 +72,7 @@ Self-contained Raspberry Pi display management for Ice & Field. One physical Pi 
 - Treats `ice-and-field-display-01` as the master controller and every other fresh installation as a pull-only playback node. Playback nodes check the master immediately at boot and every five minutes, fall back to the WordPress cloud manifest, and otherwise retain their last verified local content.
 - Synchronizes shared channels and their media while preserving each node's HDMI assignments and friendly screen names. A fresh unassigned playback node defaults its first display to Video for Screens.
 - Exposes the master manifest and checksum-addressed media on read-only port 8788 to localhost and Tailscale's private address range only. Playback nodes do not expose that fleet feed unless explicitly promoted to master and restarted.
-- Keeps retired node-only media in a recoverable `sync-retired` folder rather than deleting it when the active playback library is aligned to the master.
+- Keeps retired node-only media in a recoverable `sync-retired` folder for 30 days, then deletes it, when the active playback library is aligned to the master.
 
 Remote multi-user access and additional-node enrollment are intentionally deferred until local kiosk behavior has been verified on the Raspberry Pi.
 

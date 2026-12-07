@@ -240,6 +240,15 @@ def send_cec(state: str, config: dict) -> dict[str, str]:
     return results
 
 
+def cec_failed(results: dict[str, str]) -> bool:
+    """True when no adapter accepted the request, so it must be retried."""
+    return not results or all(str(value).startswith("error:") for value in results.values())
+
+
+CEC_RETRY_SECONDS = 60
+SCHEDULE_FETCH_SECONDS = 300
+
+
 def write_status(
     directory: Path,
     state: str,
@@ -291,8 +300,18 @@ def main() -> None:
     last_scheduled_state = ""
     manual_override = ""
     last_input_request = 0.0
+    retry_scheduled_at = 0.0
     next_fetch = 0.0
     payload = None
+    last_warning = ""
+
+    def warn(message: str) -> None:
+        # The loop runs every second; only log a warning when it changes.
+        nonlocal last_warning
+        if message != last_warning:
+            print(message, flush=True)
+            last_warning = message
+
     while True:
         config = load_config()
         if not config.get("enabled", True):
@@ -300,27 +319,33 @@ def main() -> None:
             continue
         timezone = ZoneInfo(str(config["timezone"]))
         now = datetime.now(timezone)
-        using_fallback = False
-        if payload is None or time.monotonic() >= next_fetch:
+        if time.monotonic() >= next_fetch:
+            # A failed fetch waits for the next five-minute slot rather than
+            # retrying every second while the website or network is down.
+            next_fetch = time.monotonic() + SCHEDULE_FETCH_SECONDS
             try:
                 payload = fetch_schedule(config, now, cache_path)
             except Exception as error:
                 payload = None
-                using_fallback = True
-                print(f"TV schedule warning: {error}; using fixed fallback hours.", flush=True)
-            next_fetch = time.monotonic() + 300
+                warn(f"TV schedule warning: {error}; using fixed fallback hours.")
+        using_fallback = payload is None
         try:
             window = event_window(payload, now, config) if payload is not None else fallback_window(now, config)
+            if payload is not None:
+                last_warning = ""  # healthy again; log the next problem afresh
         except Exception as error:
             using_fallback = True
             window = fallback_window(now, config)
-            print(f"TV schedule warning: {error}; using fixed fallback hours.", flush=True)
+            warn(f"TV schedule warning: {error}; using fixed fallback hours.")
         state = desired_state(now, window)
         transition = next_transition(now, window)
-        if state != last_scheduled_state:
+        if state != last_scheduled_state and time.monotonic() >= retry_scheduled_at:
             try:
                 results = send_cec(state, config)
+                if cec_failed(results):
+                    raise OSError(f"no HDMI-CEC adapter accepted TV {state}: {results}")
                 manual_override = ""
+                retry_scheduled_at = 0.0
                 last_input_request = time.monotonic()
                 detail = "no rink events" if window is None else f"{window[0].isoformat()} to {window[1].isoformat()}"
                 source = "fallback" if using_fallback else "rink schedule"
@@ -328,7 +353,8 @@ def main() -> None:
                 write_status(directory, state, "schedule", f"Following {source}.", transition, results)
                 last_scheduled_state = state
             except (OSError, subprocess.SubprocessError) as error:
-                print(f"HDMI-CEC warning: {error}", flush=True)
+                retry_scheduled_at = time.monotonic() + CEC_RETRY_SECONDS
+                print(f"HDMI-CEC warning: {error}; retrying in {CEC_RETRY_SECONDS} seconds.", flush=True)
         manual = read_manual_command(directory)
         if manual:
             manual_override = manual
