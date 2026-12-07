@@ -48,6 +48,7 @@ MEDIA_TYPES = {
 MAX_UPLOAD_BYTES = 8 * 1024 * 1024 * 1024
 STORAGE_RESERVE_BYTES = 1024 * 1024 * 1024
 FLEET_NODES_LOCK = threading.RLock()
+MEDIA_PUSH_DELAY_SECONDS = 300
 
 
 def state_directory() -> Path:
@@ -224,6 +225,50 @@ def request_node_sync(nodes: list[dict], timeout: int = 5) -> list[dict]:
         except (OSError, ValueError) as error:
             results.append({"hostname": hostname, "ok": False, "error": str(error)})
     return results
+
+
+class FleetPushQueue:
+    def __init__(self, path: Path):
+        self.path = path
+        self.lock = threading.Lock()
+
+    def deadline(self) -> float:
+        try:
+            return float(self.path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, ValueError):
+            return 0
+
+    def schedule(self) -> float:
+        with self.lock:
+            deadline = time.time() + MEDIA_PUSH_DELAY_SECONDS
+            staged = self.path.with_suffix(".tmp")
+            staged.write_text(str(deadline), encoding="utf-8")
+            staged.replace(self.path)
+            return deadline
+
+    def cancel(self) -> None:
+        with self.lock:
+            self.path.unlink(missing_ok=True)
+
+    def claim_due(self, now: float) -> bool:
+        with self.lock:
+            deadline = self.deadline()
+            if not deadline or now < deadline:
+                return False
+            self.path.unlink(missing_ok=True)
+            return True
+
+    def run(self) -> None:
+        while True:
+            time.sleep(5)
+            try:
+                if load_sync_config().get("mode") != "controller" or not self.claim_due(time.time()):
+                    continue
+                results = request_node_sync(load_fleet_nodes())
+                successful = sum(item["ok"] for item in results)
+                print(f"Scheduled media update requested on {successful}/{len(results)} playback nodes.", flush=True)
+            except OSError as error:
+                print(f"Scheduled media push warning: {error}", flush=True)
 
 
 def fleet_node(hostname: str) -> dict | None:
@@ -488,6 +533,28 @@ class StateStore:
         return state
 
     @staticmethod
+    def remove_playlist_media(state: dict, media_url: str) -> bool:
+        changed = False
+        for group in ("channels", "assignments"):
+            for content in state.get(group, {}).values():
+                settings = slideshow_settings(content)
+                if settings is None:
+                    continue
+                slides = settings["slides"]
+                remaining = [slide for slide in slides if slide_source(slide) != media_url]
+                if len(remaining) == len(slides):
+                    continue
+                changed = True
+                if remaining:
+                    settings["slides"] = remaining
+                    content["source"] = json.dumps(settings, separators=(",", ":"))
+                else:
+                    content.update(kind="standby", source="")
+                if group == "channels":
+                    content["updated_at"] = int(time.time())
+        return changed
+
+    @staticmethod
     def resolve_assignment(state: dict, assignment: dict, output: str = "", now: int | None = None) -> dict:
         resolved = dict(assignment)
         channel = resolved.get("channel", "")
@@ -519,6 +586,24 @@ def effective_revision(state: dict, now: int | None = None) -> int:
     if active:
         marker = int(hashlib.sha256("|".join(sorted(active)).encode()).hexdigest()[:4], 16) or 1
     return int(state.get("revision", 0)) * 65_536 + marker
+
+
+def slide_source(slide: object) -> str:
+    if isinstance(slide, dict):
+        return str(slide.get("source", ""))
+    return slide if isinstance(slide, str) else ""
+
+
+def slideshow_settings(content: dict) -> dict | None:
+    if content.get("kind") != "slideshow":
+        return None
+    try:
+        settings = json.loads(content.get("source", "{}"))
+        if isinstance(settings, dict) and isinstance(settings.get("slides"), list):
+            return settings
+    except (json.JSONDecodeError, TypeError):
+        pass
+    return None
 
 
 class MediaStore:
@@ -598,7 +683,7 @@ class MediaStore:
                 continue
             media.append({key: item.get(key, "") for key in (
                 "id", "name", "kind", "content_type", "size", "sha256",
-                "uploaded_at", "start", "end",
+                "uploaded_at", "start", "end", "title",
             )} | {"file": f"{item['sha256']}{suffix}"})
         return {
             "schema": 1,
@@ -659,11 +744,22 @@ class MediaStore:
             if not item:
                 return False
             path = self.directory / item.get("stored_name", "")
-            try:
-                path.unlink(missing_ok=True)
-            finally:
-                self._save(index)
+            self._save(index)
+            path.unlink(missing_ok=True)
             return True
+
+    def update_title(self, media_id: str, title: str) -> dict:
+        title = title.strip()
+        if len(title) > 120:
+            raise ValueError("Use a title of 120 characters or fewer.")
+        with self.lock:
+            index = self._load()
+            item = index.get("items", {}).get(media_id)
+            if not item or item.get("kind") != "image":
+                raise ValueError("Image not found.")
+            item["title"] = title
+            self._save(index)
+            return dict(item, id=media_id, url=f"/media/{media_id}")
 
     def update_schedule(self, media_id: str, start: str, end: str) -> dict:
         schedule_re = re.compile(r"^$|^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$")
@@ -939,7 +1035,7 @@ async function loadStatus(){
 }
 function fleetScreenMarkup(node,screen,canManage){const labels={schedule:'Schedule',pricing:'Pricing',rules:'Public Skating Rules',video_for_screens:'Video for Screens'},channel=screen.channel||'',custom=!channel&&screen.kind&&screen.kind!=='standby',display=labels[channel]||(custom?'Custom content':'Standby'),customOption=custom?'<option value="__custom" selected disabled>Custom content</option>':'',options=customOption+[['','Standby'],...Object.entries(labels)].map(([value,label])=>`<option value="${value}"${!custom&&value===channel?' selected':''}>${label}</option>`).join(''),takeover=screen.takeover||{},now=Math.floor(Date.now()/1000),takeoverText=takeover.end_at>now?(takeover.start_at<=now?`<div class="node-meta"><strong>Temporary takeover active</strong> until ${new Date(takeover.end_at*1000).toLocaleString()}</div>`:`<div class="node-meta"><strong>Takeover scheduled</strong> for ${new Date(takeover.start_at*1000).toLocaleString()}</div>`):'';return `<div class="fleet-screen"><div><strong>${esc(screen.name||screen.output)}</strong><div class="node-meta">${esc(screen.output)} · Normal display: ${esc(display)}</div>${takeoverText}</div>${canManage?`<select data-fleet-host="${esc(node.hostname)}" data-fleet-output="${esc(screen.output)}" data-saved="${esc(custom?'__custom':channel)}" aria-label="Content shown on ${esc(screen.name||screen.output)}">${options}</select>`:''}<div class="status fleet-screen-status" aria-live="polite"></div></div>`;}
 async function loadFleetNodes(){const root=document.querySelector('#fleet-nodes');try{const response=await fetch('/api/sync/nodes',{cache:'no-store'}),data=await response.json();if(!response.ok)throw new Error(data.error||'Could not read attached nodes.');renderTakeoverScreens(data.nodes||[]);if(!data.nodes.length){root.innerHTML='<p class="muted">No display nodes are registered yet.</p>';return;}const now=Date.now();root.innerHTML=data.nodes.map(node=>{const updated=new Date(Number(node.last_updated)*1000),age=Math.max(0,now-updated.getTime()),master=node.role==='master',current=node.hostname===data.current_hostname,state=master?'Master controller':age>15*60*1000?'Check-in overdue':'Recently synced',dateLabel=master?'Content updated':'Last synced',screens=node.screens||[],screenText=screens.length?`<div class="fleet-screens">${screens.map(screen=>fleetScreenMarkup(node,screen,data.can_manage)).join('')}</div>`:'<div class="node-meta">Screens: Not named yet</div>';return `<div class="node-row${current?' current':''}"><div><strong>${esc(node.hostname)}</strong>${current?'<span class="current-node">Current node</span>':''}<div class="node-meta">${master?'Master':'Playback node'} · Revision ${Number(node.revision)||0} · ${esc(node.address||'Private network')}</div>${screenText}</div><div class="node-age"><strong>${state}</strong><div class="node-meta">${dateLabel} ${updated.toLocaleString()}</div></div></div>`;}).join('');root.querySelectorAll('[data-fleet-host]').forEach(select=>select.addEventListener('change',saveFleetAssignment));}catch(error){root.innerHTML=`<p class="error">${esc(error.message)}</p>`;}}
-function renderTakeoverMedia(data){const root=document.querySelector('#takeover-media');if(!root)return;root.innerHTML=(data.media||[]).filter(item=>item.kind==='image'||item.kind==='video').map(item=>`<label class="takeover-choice"><input type="checkbox" value="${esc(item.url)}" data-kind="${esc(item.kind)}"><span>${esc(item.name)} <small>(${esc(item.kind)})</small></span></label>`).join('')||'<p class="muted">Upload takeover media to the Local Media Library first.</p>';}
+function renderTakeoverMedia(data){const root=document.querySelector('#takeover-media');if(!root)return;root.innerHTML=(data.media||[]).filter(item=>item.kind==='image'||item.kind==='video').map(item=>`<label class="takeover-choice"><input type="checkbox" value="${esc(item.url)}" data-kind="${esc(item.kind)}"><span>${esc(item.title||item.name)} <small>(${esc(item.kind)})</small></span></label>`).join('')||'<p class="muted">Upload takeover media to the Local Media Library first.</p>';}
 function renderTakeoverScreens(nodes){const select=document.querySelector('#takeover-screen');if(!select)return;const previous=select.value,options=[];(nodes||[]).forEach(node=>(node.screens||[]).forEach(screen=>options.push(`<option value="${esc(JSON.stringify({hostname:node.hostname,output:screen.output}))}">${esc(screen.name||screen.output)} — ${esc(node.hostname)}</option>`)));select.innerHTML=options.join('')||'<option value="">No fleet screens found</option>';if([...select.options].some(option=>option.value===previous))select.value=previous;}
 function takeoverPayload(action='schedule'){const target=JSON.parse(document.querySelector('#takeover-screen').value||'{}'),selected=[...document.querySelectorAll('#takeover-media input:checked')],duration=Math.max(1,Math.min(10080,Number(document.querySelector('#takeover-duration').value)||60)),startValue=document.querySelector('#takeover-start').value,startAt=startValue?Math.floor(new Date(startValue).getTime()/1000):Math.floor(Date.now()/1000);if(!target.hostname||!target.output)throw new Error('Choose a screen.');if(action==='cancel')return {...target,action};if(!selected.length)throw new Error('Choose takeover media.');const kinds=selected.map(option=>option.dataset.kind);if(selected.length>1&&kinds.some(kind=>kind!=='image'))throw new Error('A slideshow can contain images only.');let kind=selected.length>1?'slideshow':kinds[0],source=selected[0].value;if(kind==='slideshow'){const hold=Math.max(2,Math.min(120,Number(document.querySelector('#takeover-hold').value)||8));source=JSON.stringify({slides:selected.map(option=>option.value),seconds:hold});}return {...target,action,kind,source,start_at:startAt,end_at:startAt+duration*60};}
 async function saveTakeover(action='schedule'){const result=document.querySelector('#takeover-result'),button=document.querySelector(action==='cancel'?'#takeover-cancel':'#takeover-save');try{const payload=takeoverPayload(action);button.disabled=true;result.className='status';result.textContent=action==='cancel'?'Cancelling takeover…':'Scheduling takeover…';const response=await fetch('/api/sync/takeover',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}),data=await response.json();if(!response.ok)throw new Error(data.error||'Could not update the takeover.');result.classList.add('success');result.textContent=action==='cancel'?'Takeover cancelled; the normal screen is restored.':'Takeover scheduled. The normal screen will return automatically.';setTimeout(loadStatus,1200);}catch(error){result.className='status error';result.textContent=error.message;}finally{button.disabled=false;}}
@@ -951,12 +1047,12 @@ function renderMedia(data){
   const root=document.querySelector('#media-items');root.innerHTML='';
   if(!data.media.length){root.innerHTML='<p class="muted">No local media has been uploaded yet.</p>';return;}
   data.media.forEach(item=>{const card=document.createElement('article');card.className='media-item';const preview=item.kind==='video'?`<video src="${esc(item.url)}" muted controls preload="metadata"></video>`:`<img src="${esc(item.url)}" alt="">`;
-    const schedule=item.kind==='image'?`<details><summary>Display schedule</summary><label>Starts showing (optional)</label><input class="media-start" type="datetime-local" value="${esc(item.start||'')}"><label>Stops showing (optional)</label><input class="media-end" type="datetime-local" value="${esc(item.end||'')}"><button class="secondary schedule" type="button">Save schedule</button></details>`:'';
-    card.innerHTML=`<div class="media-preview">${preview}</div><div class="media-info"><div class="media-name">${esc(item.name)}</div><div class="muted">${esc(item.kind)} · ${size(item.size)}</div>${schedule}<div class="media-actions"><button class="secondary all">Use on all screens</button><button class="danger remove">Remove</button></div><div class="status" aria-live="polite"></div></div>`;
-    card.querySelector('.all').addEventListener('click',()=>assignAll(item,card));card.querySelector('.remove').addEventListener('click',()=>removeMedia(item,card));const scheduleButton=card.querySelector('.schedule');if(scheduleButton)scheduleButton.addEventListener('click',()=>saveMediaSchedule(item,card));root.appendChild(card);});
+    const schedule=item.kind==='image'?`<details><summary>Slide title and schedule</summary><label>Slide title (optional)</label><input class="media-title" maxlength="120" value="${esc(item.title||'')}" placeholder="${esc(item.name)}"><button class="secondary save-title" type="button">Save title</button><label>Starts showing (optional)</label><input class="media-start" type="datetime-local" value="${esc(item.start||'')}"><label>Stops showing (optional)</label><input class="media-end" type="datetime-local" value="${esc(item.end||'')}"><button class="secondary schedule" type="button">Save schedule</button></details>`:'';
+    card.innerHTML=`<div class="media-preview">${preview}</div><div class="media-info"><div class="media-name">${esc(item.title||item.name)}</div><div class="muted">${esc(item.kind)} · ${size(item.size)}</div>${schedule}<div class="media-actions"><button class="secondary all">Use on all screens</button><button class="danger remove">Remove</button></div><div class="status" aria-live="polite"></div></div>`;
+    card.querySelector('.all').addEventListener('click',()=>assignAll(item,card));card.querySelector('.remove').addEventListener('click',()=>removeMedia(item,card));const scheduleButton=card.querySelector('.schedule');if(scheduleButton){scheduleButton.addEventListener('click',()=>saveMediaSchedule(item,card));card.querySelector('.save-title').addEventListener('click',()=>saveMediaTitle(item,card));}root.appendChild(card);});
 }
-function mediaOptions(data){return data.media.map(item=>`<option value="${esc(item.url)}" data-kind="${esc(item.kind)}">${esc(item.name)} (${esc(item.kind)})</option>`).join('');}
-function slideshowEditor(data,saved){let config={slides:[],seconds:8};if(saved.kind==='slideshow'){try{config=JSON.parse(saved.source)}catch(e){}}const selected=new Set((config.slides||[]).map(item=>typeof item==='string'?item:item.source)),images=data.media.filter(item=>item.kind==='image').sort((a,b)=>a.name.localeCompare(b.name,undefined,{numeric:true}));return `<div class="slideshow-editor" hidden><label>Slides in playback order</label><p class="muted">Choose at least two saved images. Edit dates on each image in the Media Library above.</p><select class="slide-choices" multiple size="8">${images.map(item=>`<option value="${esc(item.url)}"${selected.has(item.url)?' selected':''}>${esc(item.name)}</option>`).join('')}</select><label>Seconds per slide</label><input class="slide-seconds" type="number" min="2" max="120" value="${Number(config.seconds)||8}"></div>`;}
+function mediaOptions(data){return data.media.map(item=>`<option value="${esc(item.url)}" data-kind="${esc(item.kind)}">${esc(item.title||item.name)} (${esc(item.kind)})</option>`).join('');}
+function slideshowEditor(data,saved){let config={slides:[],seconds:8};if(saved.kind==='slideshow'){try{config=JSON.parse(saved.source)}catch(e){}}const selected=new Set((config.slides||[]).map(item=>typeof item==='string'?item:item.source)),positions=new Map([...selected].map((url,index)=>[url,index])),images=data.media.filter(item=>item.kind==='image').sort((a,b)=>(positions.get(a.url)??Infinity)-(positions.get(b.url)??Infinity)||a.name.localeCompare(b.name,undefined,{numeric:true}));return `<div class="slideshow-editor" hidden><label>Slides in playback order</label><p class="muted">Choose one or more saved images. Edit titles and dates in the Media Library.</p><select class="slide-choices" multiple size="8">${images.map(item=>`<option value="${esc(item.url)}"${selected.has(item.url)?' selected':''}>${esc(item.title||item.name)}</option>`).join('')}</select><label>Seconds per slide</label><input class="slide-seconds" type="number" min="2" max="120" value="${Number(config.seconds)||8}"></div>`;}
 function renderChannels(data){
   const labels={schedule:'Schedule',pricing:'Pricing',rules:'Public Skating Rules',video_for_screens:'Video for Screens'},root=document.querySelector('#channels');root.innerHTML='';
   Object.entries(labels).forEach(([key,label])=>{const saved=data.state.channels[key]||{kind:'standby',source:''},card=document.createElement('section');card.className='card';
@@ -995,7 +1091,33 @@ async function saveChannel(event){event.preventDefault();const form=event.curren
 async function saveMediaSchedule(item,card){const status=card.querySelector('.status'),button=card.querySelector('.schedule');status.className='status';status.textContent='Saving schedule…';button.disabled=true;try{const response=await fetch('/api/media/schedule',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:item.id,start:card.querySelector('.media-start').value,end:card.querySelector('.media-end').value})}),data=await response.json();if(!response.ok)throw new Error(data.error||'Could not save schedule.');status.classList.add('success');status.textContent='Schedule saved. Any playlists using this image will update momentarily.';setTimeout(loadStatus,900);}catch(error){status.classList.add('error');status.textContent=error.message;}finally{button.disabled=false;}}
 async function uploadMedia(){const input=document.querySelector('#media-file'),files=[...input.files],button=document.querySelector('#media-upload'),progress=document.querySelector('#upload-progress'),status=document.querySelector('#upload-status');status.className='status';if(!files.length){status.classList.add('error');status.textContent='Choose one or more files first.';return;}button.disabled=true;progress.hidden=false;progress.value=0;let completed=0;try{for(const file of files){status.textContent=`Uploading ${completed+1} of ${files.length}: ${file.name}`;await new Promise((resolve,reject)=>{const request=new XMLHttpRequest();request.open('POST',`/api/media/upload?filename=${encodeURIComponent(file.name)}`);request.setRequestHeader('Content-Type','application/octet-stream');request.upload.onprogress=event=>{if(event.lengthComputable)progress.value=Math.round(((completed+(event.loaded/event.total))/files.length)*100);};request.onload=()=>{let data={};try{data=JSON.parse(request.responseText);}catch(e){}if(request.status<200||request.status>=300){reject(new Error(data.error||`Upload failed for ${file.name}.`));return;}resolve();};request.onerror=()=>reject(new Error(`The connection ended while uploading ${file.name}.`));request.send(file);});completed++;progress.value=Math.round(completed/files.length*100);}status.classList.add('success');status.textContent=`${completed} file${completed===1?'':'s'} uploaded and stored locally.`;input.value='';await loadStatus();}catch(error){status.classList.add('error');status.textContent=`${completed} of ${files.length} uploaded. ${error.message}`;}finally{button.disabled=false;}}
 async function assignAll(item,card){const status=card.querySelector('.status');status.className='status';status.textContent='Applying…';try{for(const output of currentData.outputs){const saved=currentData.state.assignments[output.name]||{};const response=await fetch('/api/assign',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({output:output.name,kind:item.kind,source:item.url,label:saved.label||output.name})});if(!response.ok){const data=await response.json();throw new Error(data.error||'Could not update every screen.');}}status.classList.add('success');status.textContent='Assigned to all connected screens.';setTimeout(loadStatus,900);}catch(error){status.classList.add('error');status.textContent=error.message;}}
-async function removeMedia(item,card){if(!confirm(`Remove “${item.name}” from this node?`))return;const status=card.querySelector('.status');status.textContent='Removing…';const response=await fetch(`/api/media/${item.id}`,{method:'DELETE'});const data=await response.json();if(!response.ok){status.classList.add('error');status.textContent=data.error||'Could not remove this file.';return;}await loadStatus();}
+async function saveMediaTitle(item,card){
+  const status=card.querySelector('.status'),button=card.querySelector('.save-title');
+  button.disabled=true;status.className='status';status.textContent='Saving title…';
+  try {
+    const response=await fetch('/api/media/title',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:item.id,title:card.querySelector('.media-title').value})});
+    const data=await response.json();
+    if(!response.ok)throw new Error(data.error||'Could not save the title.');
+    await loadStatus();
+  } catch(error){status.className='status error';status.textContent=error.message;}
+  finally{button.disabled=false;}
+}
+async function removeMedia(item,card){
+  if(!confirm(`Remove “${item.title||item.name}” from this node and its playlists?`))return;
+  const status=card.querySelector('.status'),button=card.querySelector('.remove');
+  button.disabled=true;status.className='status';status.textContent='Removing…';
+  try {
+    const response=await fetch(`/api/media/${item.id}`,{method:'DELETE'}),data=await response.json();
+    if(!response.ok)throw new Error(data.error||'Could not remove this file.');
+    await loadStatus();
+    if(data.fleet_push_at){
+      const result=document.querySelector('#fleet-push-result');
+      result.className='status';
+      result.textContent=`Fleet push scheduled for ${new Date(data.fleet_push_at*1000).toLocaleTimeString()}. Push now to send it sooner.`;
+    }
+  } catch(error){status.className='status error';status.textContent=error.message;}
+  finally{button.disabled=false;}
+}
 document.querySelector('#media-upload').addEventListener('click',uploadMedia);
 document.querySelector('#tv-power-toggle').addEventListener('click',toggleTvPower);
 document.querySelector('#fleet-push').addEventListener('click',pushFleetSync);
@@ -1083,6 +1205,7 @@ def display_page(output: str, assignment: dict, revision: int) -> bytes:
 class Handler(BaseHTTPRequestHandler):
     store: StateStore
     media: MediaStore
+    fleet_push: FleetPushQueue
 
     def log_message(self, fmt: str, *args: object) -> None:
         print(f"{self.address_string()} - {fmt % args}", flush=True)
@@ -1188,6 +1311,7 @@ class Handler(BaseHTTPRequestHandler):
             if load_sync_config().get("mode") != "controller":
                 self.send_bytes(json_bytes({"ok": False, "error": "Only the master controller can push fleet updates."}), "application/json", HTTPStatus.CONFLICT)
                 return
+            self.fleet_push.cancel()
             results = request_node_sync(load_fleet_nodes())
             self.send_bytes(json_bytes({"ok": True, "results": results}), "application/json", HTTPStatus.ACCEPTED)
             return
@@ -1265,6 +1389,19 @@ class Handler(BaseHTTPRequestHandler):
             except (ValueError, TypeError, OSError) as error:
                 self.send_bytes(json_bytes({"ok": False, "error": str(error)}), "application/json", HTTPStatus.BAD_REQUEST)
             return
+        if parsed.path == "/api/media/title":
+            try:
+                length = min(int(self.headers.get("Content-Length", "0")), 4096)
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                with self.store.lock:
+                    item = self.media.update_title(str(payload.get("id", "")), str(payload.get("title", "")))
+                    state = self.store.load()
+                    state["revision"] = int(state.get("revision", 0)) + 1
+                    self.store.save(state)
+                self.send_bytes(json_bytes({"ok": True, "media": item}), "application/json")
+            except (ValueError, TypeError, OSError) as error:
+                self.send_bytes(json_bytes({"ok": False, "error": str(error)}), "application/json", HTTPStatus.BAD_REQUEST)
+            return
         if parsed.path == "/api/media/schedule":
             try:
                 length = min(int(self.headers.get("Content-Length", "0")), 32_768)
@@ -1319,20 +1456,24 @@ class Handler(BaseHTTPRequestHandler):
         if not MEDIA_ID_RE.fullmatch(media_id):
             self.send_bytes(json_bytes({"ok": False, "error": "Invalid media item."}), "application/json", HTTPStatus.BAD_REQUEST)
             return
+        try:
+            with self.store.lock:
+                self.remove_media(media_id)
+        except OSError as error:
+            self.send_bytes(json_bytes({"ok": False, "error": str(error)}), "application/json", HTTPStatus.INTERNAL_SERVER_ERROR)
+
+    def remove_media(self, media_id: str) -> None:
         media_url = f"/media/{media_id}"
         state = self.store.load()
+        users = [assignment.get("label", output) for output, assignment in state.get("assignments", {}).items() if assignment.get("source") == media_url]
+        users.extend(content.get("label", CHANNELS.get(key, key)) for key, content in state.get("channels", {}).items() if content.get("source") == media_url)
+
         def uses_media(content: dict) -> bool:
-            if content.get("source") == media_url:
-                return True
-            if content.get("kind") != "slideshow":
-                return False
-            try:
-                slides = json.loads(content.get("source", "{}" )).get("slides", [])
-                return any((item if isinstance(item, str) else item.get("source")) == media_url for item in slides)
-            except (json.JSONDecodeError, AttributeError):
-                return False
-        users = [assignment.get("label", output) for output, assignment in state.get("assignments", {}).items() if uses_media(assignment)]
-        users.extend(content.get("label", CHANNELS.get(key, key)) for key, content in state.get("channels", {}).items() if uses_media(content))
+            settings = slideshow_settings(content)
+            return content.get("source") == media_url or (
+                settings is not None and any(slide_source(slide) == media_url for slide in settings["slides"])
+            )
+
         now = int(time.time())
         users.extend(f"temporary takeover on {state.get('assignments', {}).get(output, {}).get('label', output)}" for output, content in state.get("takeovers", {}).items() if isinstance(content, dict) and int(content.get("end_at", 0)) > now and uses_media(content))
         for node in load_fleet_nodes():
@@ -1343,10 +1484,17 @@ class Handler(BaseHTTPRequestHandler):
         if users:
             self.send_bytes(json_bytes({"ok": False, "error": f"This file is currently assigned to {', '.join(users)}. Change those screens before removing it."}), "application/json", HTTPStatus.CONFLICT)
             return
-        if not self.media.delete(media_id):
+        if not self.media.get(media_id):
             self.send_bytes(json_bytes({"ok": False, "error": "Media item not found."}), "application/json", HTTPStatus.NOT_FOUND)
             return
-        self.send_bytes(json_bytes({"ok": True}), "application/json")
+        pruned = self.store.remove_playlist_media(state, media_url)
+        state["revision"] = int(state.get("revision", 0)) + 1
+        self.store.save(state)
+        self.media.delete(media_id)
+        deadline = 0
+        if load_sync_config().get("mode") == "controller":
+            deadline = self.fleet_push.schedule()
+        self.send_bytes(json_bytes({"ok": True, "playlist_updated": pruned, "fleet_push_at": deadline}), "application/json")
 
     def do_HEAD(self) -> None:
         path = self.path.split("?", 1)[0]
@@ -1519,11 +1667,13 @@ def main() -> None:
     args = parser.parse_args()
     Handler.store = StateStore(state_directory() / "state.json")
     Handler.media = MediaStore(state_directory() / "media")
+    Handler.fleet_push = FleetPushQueue(state_directory() / "media-fleet-push")
     SyncHandler.store = Handler.store
     SyncHandler.media = Handler.media
     sync_server = ThreadingHTTPServer(("0.0.0.0", 8788), SyncHandler)
     threading.Thread(target=sync_server.serve_forever, name="fleet-sync-feed", daemon=True).start()
     server = ThreadingHTTPServer((args.host, args.port), Handler)
+    threading.Thread(target=Handler.fleet_push.run, name="media-fleet-push", daemon=True).start()
     print(f"{APP_NAME} {VERSION} listening on http://{args.host}:{args.port}; private fleet feed on port 8788", flush=True)
     server.serve_forever()
 

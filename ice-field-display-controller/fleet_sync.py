@@ -143,7 +143,7 @@ def apply_manifest(manifest_url: str, manifest: dict, store: StateStore, media: 
         if not verified_local:
             download_verified(object_url(manifest_url, manifest, remote), destination, remote["sha256"], int(remote.get("size", 0)))
         items[media_id] = {key: remote.get(key, "") for key in (
-            "id", "name", "kind", "content_type", "size", "sha256", "uploaded_at", "start", "end",
+            "id", "name", "kind", "content_type", "size", "sha256", "uploaded_at", "start", "end", "title",
         )} | {"stored_name": stored_name}
     protected_ids = set()
     for assignment in state.get("assignments", {}).values():

@@ -1,5 +1,16 @@
 # Ice & Field Display Controller
 
+In the Local Media Library, use **Slide title and schedule** to give an image a
+friendly title. Slide lists use the filename if the title is blank. Removing
+an image also removes it from the node's saved slideshows. An empty slideshow
+returns to standby. Direct screen assignments and active or upcoming takeovers
+still need to be reassigned before their media can be removed.
+
+On the master, each removal resets a five-minute timer for one fleet push.
+**Push updates to playback nodes** sends immediately and clears the timer.
+Playback nodes also keep their regular polling schedule. A new playlist saved
+in WordPress can replace the master's local Video for Screens edits.
+
 ### Automatic TV power
 
 When HDMI-CEC is available, each display Pi keeps itself running and controls only the attached TV. It reads the public weekly schedule cache, wakes the TV 15 minutes before the earliest Gold or Silver rink event, and requests standby 15 minutes after the latest event ends. A valid day with no rink events stays off. If the current weekly cache cannot be read, the safe fallback window is 5:30 AM–11:00 PM.

@@ -8,7 +8,34 @@ from unittest.mock import patch
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from controller import MediaStore, StateStore, admin_page, detect_outputs, detect_x11_outputs, display_page, effective_revision, load_fleet_nodes, local_fleet_node, master_fleet_node, master_fleet_nodes, page_shell, record_fleet_node, request_node_assignment, request_node_sync, request_node_takeover, update_fleet_screen_assignment, valid_media_signature
+from controller import FleetPushQueue, MediaStore, StateStore, admin_page, detect_outputs, detect_x11_outputs, display_page, effective_revision, load_fleet_nodes, local_fleet_node, master_fleet_node, master_fleet_nodes, page_shell, record_fleet_node, request_node_assignment, request_node_sync, request_node_takeover, update_fleet_screen_assignment, valid_media_signature
+
+
+class MediaPlaylistTests(unittest.TestCase):
+    def test_removal_preserves_order_and_dates_then_returns_to_standby(self):
+        first = f"/media/{'a' * 32}"
+        second = {"source": f"/media/{'b' * 32}", "start": "2026-12-07T12:00", "end": ""}
+        channel = {"kind": "slideshow", "source": json.dumps({"slides": [first, second, first], "seconds": 12})}
+        state = {"channels": {"video_for_screens": channel}}
+        self.assertTrue(StateStore.remove_playlist_media(state, first))
+        self.assertEqual({"slides": [second], "seconds": 12}, json.loads(channel["source"]))
+        self.assertTrue(StateStore.remove_playlist_media(state, second["source"]))
+        self.assertEqual(("standby", ""), (channel["kind"], channel["source"]))
+
+    def test_push_waits_after_latest_deletion_and_manual_cancel_clears_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "pending"
+            queue = FleetPushQueue(path)
+            with patch("controller.time.time", side_effect=[1000, 1100, 1500]):
+                self.assertEqual(1300, queue.schedule())
+                self.assertEqual(1400, queue.schedule())
+                self.assertFalse(queue.claim_due(1300))
+                restarted_queue = FleetPushQueue(path)
+                self.assertTrue(restarted_queue.claim_due(1400))
+                self.assertFalse(queue.claim_due(1400))
+                queue.schedule()
+                queue.cancel()
+                self.assertFalse(queue.claim_due(1800))
 
 
 class StateStoreTests(unittest.TestCase):
