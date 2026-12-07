@@ -523,14 +523,30 @@ class StateStore:
         if channel not in CHANNELS:
             raise ValueError("Invalid display channel.")
         kind, source = self.validate_content(kind, source)
-        state = self.load()
-        state.setdefault("channels", {})[channel] = {
-            "label": CHANNELS[channel], "kind": kind, "source": source,
-            "updated_at": int(time.time()),
-        }
-        state["revision"] = int(state.get("revision", 0)) + 1
-        self.save(state)
-        return state
+        with self.lock:
+            state = self.load()
+            state.setdefault("channels", {})[channel] = {
+                "label": CHANNELS[channel], "kind": kind, "source": source,
+                "updated_at": int(time.time()),
+            }
+            state["revision"] = int(state.get("revision", 0)) + 1
+            self.save(state)
+            return state
+
+    def append_video_slide(self, item: dict) -> bool:
+        with self.lock:
+            channel = self.load()["channels"]["video_for_screens"]
+            settings = slideshow_settings(channel)
+            if settings is None:
+                if channel.get("kind") != "standby":
+                    raise ValueError("Set Video for Screens to a local image slideshow first.")
+                settings = {"slides": [], "seconds": 8}
+            source = f"/media/{item['id']}"
+            if any(slide_source(slide) == source for slide in settings["slides"]):
+                return False
+            settings["slides"].append({"source": source, "start": item.get("start", ""), "end": item.get("end", "")})
+            self.save_channel("video_for_screens", "slideshow", json.dumps(settings))
+            return True
 
     @staticmethod
     def remove_playlist_media(state: dict, media_url: str) -> bool:
@@ -1045,10 +1061,21 @@ function renderTvPower(power){const button=document.querySelector('#tv-power-tog
 async function toggleTvPower(){const button=document.querySelector('#tv-power-toggle'),result=document.querySelector('#tv-power-result'),action=button.dataset.action;button.disabled=true;result.className='status';result.textContent=action==='on'?'Requesting TV power on…':'Requesting TV standby…';try{const response=await fetch('/api/tv-power',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action})}),data=await response.json();if(!response.ok)throw new Error(data.error||'Could not control the TV.');result.classList.add('success');result.textContent=action==='on'?'TV power-on requested.':'TV standby requested.';setTimeout(loadStatus,1800);}catch(error){result.classList.add('error');result.textContent=error.message;button.disabled=false;}}
 function renderMedia(data){
   const root=document.querySelector('#media-items');root.innerHTML='';
+  const videoChannel=data.state.channels.video_for_screens;
+  const members=new Set();
+  if(videoChannel?.kind==='slideshow'){
+    try {
+      for(const slide of JSON.parse(videoChannel.source).slides)members.add(typeof slide==='string'?slide:slide?.source);
+    } catch(error) { console.warn('Could not read saved slideshow membership.',error); }
+  }
   if(!data.media.length){root.innerHTML='<p class="muted">No local media has been uploaded yet.</p>';return;}
   data.media.forEach(item=>{const card=document.createElement('article');card.className='media-item';const preview=item.kind==='video'?`<video src="${esc(item.url)}" muted controls preload="metadata"></video>`:`<img src="${esc(item.url)}" alt="">`;
     const schedule=item.kind==='image'?`<details><summary>Slide title and schedule</summary><label>Slide title (optional)</label><input class="media-title" maxlength="120" value="${esc(item.title||'')}" placeholder="${esc(item.name)}"><button class="secondary save-title" type="button">Save title</button><label>Starts showing (optional)</label><input class="media-start" type="datetime-local" value="${esc(item.start||'')}"><label>Stops showing (optional)</label><input class="media-end" type="datetime-local" value="${esc(item.end||'')}"><button class="secondary schedule" type="button">Save schedule</button></details>`:'';
-    card.innerHTML=`<div class="media-preview">${preview}</div><div class="media-info"><div class="media-name">${esc(item.title||item.name)}</div><div class="muted">${esc(item.kind)} · ${size(item.size)}</div>${schedule}<div class="media-actions"><button class="secondary all">Use on all screens</button><button class="danger remove">Remove</button></div><div class="status" aria-live="polite"></div></div>`;
+    const membership=item.kind!=='image'?'':members.has(item.url)
+      ?'<span class="status success">Currently in slideshow</span>'
+      :'<button class="secondary add-slide" type="button">Add to slideshow</button>';
+    card.innerHTML=`<div class="media-preview">${preview}</div><div class="media-info"><div class="media-name">${esc(item.title||item.name)}</div><div class="muted">${esc(item.kind)} · ${size(item.size)}</div>${schedule}<div class="media-actions">${membership}<button class="secondary all">Use on all screens</button><button class="danger remove">Remove</button></div><div class="status" aria-live="polite"></div></div>`;
+    card.querySelector('.add-slide')?.addEventListener('click',()=>addMediaSlide(item,card));
     card.querySelector('.all').addEventListener('click',()=>assignAll(item,card));card.querySelector('.remove').addEventListener('click',()=>removeMedia(item,card));const scheduleButton=card.querySelector('.schedule');if(scheduleButton){scheduleButton.addEventListener('click',()=>saveMediaSchedule(item,card));card.querySelector('.save-title').addEventListener('click',()=>saveMediaTitle(item,card));}root.appendChild(card);});
 }
 function mediaOptions(data){return data.media.map(item=>`<option value="${esc(item.url)}" data-kind="${esc(item.kind)}">${esc(item.title||item.name)} (${esc(item.kind)})</option>`).join('');}
@@ -1102,6 +1129,24 @@ async function saveMediaTitle(item,card){
   } catch(error){status.className='status error';status.textContent=error.message;}
   finally{button.disabled=false;}
 }
+function showQueuedFleetPush(deadline){
+  if(!deadline)return;
+  const result=document.querySelector('#fleet-push-result');
+  result.className='status';
+  result.textContent=`Fleet push scheduled for ${new Date(deadline*1000).toLocaleTimeString()}. Push now to send it sooner.`;
+}
+async function addMediaSlide(item,card){
+  const status=card.querySelector('.status[aria-live]'),button=card.querySelector('.add-slide');
+  button.disabled=true;status.className='status';status.textContent='Adding to slideshow…';
+  try {
+    const response=await fetch('/api/media/add-slide',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:item.id})});
+    const data=await response.json();
+    if(!response.ok)throw new Error(data.error||'Could not add the slide.');
+    await loadStatus();
+    showQueuedFleetPush(data.fleet_push_at);
+  } catch(error){status.className='status error';status.textContent=error.message;}
+  finally{button.disabled=false;}
+}
 async function removeMedia(item,card){
   if(!confirm(`Remove “${item.title||item.name}” from this node and its playlists?`))return;
   const status=card.querySelector('.status'),button=card.querySelector('.remove');
@@ -1110,11 +1155,7 @@ async function removeMedia(item,card){
     const response=await fetch(`/api/media/${item.id}`,{method:'DELETE'}),data=await response.json();
     if(!response.ok)throw new Error(data.error||'Could not remove this file.');
     await loadStatus();
-    if(data.fleet_push_at){
-      const result=document.querySelector('#fleet-push-result');
-      result.className='status';
-      result.textContent=`Fleet push scheduled for ${new Date(data.fleet_push_at*1000).toLocaleTimeString()}. Push now to send it sooner.`;
-    }
+    showQueuedFleetPush(data.fleet_push_at);
   } catch(error){status.className='status error';status.textContent=error.message;}
   finally{button.disabled=false;}
 }
@@ -1386,6 +1427,22 @@ class Handler(BaseHTTPRequestHandler):
                 filename = parse_qs(parsed.query).get("filename", [""])[0]
                 item = self.media.upload(self.rfile, filename, length)
                 self.send_bytes(json_bytes({"ok": True, "media": item}), "application/json", HTTPStatus.CREATED)
+            except (ValueError, TypeError, OSError) as error:
+                self.send_bytes(json_bytes({"ok": False, "error": str(error)}), "application/json", HTTPStatus.BAD_REQUEST)
+            return
+        if parsed.path == "/api/media/add-slide":
+            try:
+                length = min(int(self.headers.get("Content-Length", "0")), 4096)
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                with self.store.lock:
+                    found = self.media.get(str(payload.get("id", "")))
+                    if not found or found[0].get("kind") != "image":
+                        raise ValueError("Image not found.")
+                    added = self.store.append_video_slide(dict(found[0], id=str(payload["id"])))
+                    deadline = 0
+                    if added and load_sync_config().get("mode") == "controller":
+                        deadline = self.fleet_push.schedule()
+                self.send_bytes(json_bytes({"ok": True, "fleet_push_at": deadline}), "application/json")
             except (ValueError, TypeError, OSError) as error:
                 self.send_bytes(json_bytes({"ok": False, "error": str(error)}), "application/json", HTTPStatus.BAD_REQUEST)
             return

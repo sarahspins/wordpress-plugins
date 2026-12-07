@@ -6,6 +6,10 @@ an image also removes it from the node's saved slideshows. An empty slideshow
 returns to standby. Direct screen assignments and active or upcoming takeovers
 still need to be reassigned before their media can be removed.
 
+**Add to slideshow** appends an image to Video for Screens using its saved dates.
+Images already in that playlist show **Currently in slideshow**. On the master,
+additions and removals share the same fleet push timer.
+
 On the master, each removal resets a five-minute timer for one fleet push.
 **Push updates to playback nodes** sends immediately and clears the timer.
 Playback nodes also keep their regular polling schedule. A new playlist saved

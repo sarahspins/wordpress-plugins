@@ -27,6 +27,8 @@ Release 1.3 publishes the tested Rink Displays 2.8.25 field-availability calenda
 
 ## Current state
 
+- The Pi media library has local Add to slideshow and Currently in slideshow controls for Video for Screens. Appends preserve image dates and playlist order and reuse the existing batched push. Deployment is pending.
+
 - The Pi controller can locally remove media from saved slideshows, batch master fleet pushes five minutes after the last deletion, and display optional image titles in slide lists. Manual fleet push cancels the pending batch. Direct assignments and pending or active takeovers remain protected. Deployment is pending.
 
 - The Pi Wi-Fi watchdog allows one recovery reboot per hour after six consecutive eligible failures. The cooldown survives reboot and reconnection. Root-owned fleet installation is pending.

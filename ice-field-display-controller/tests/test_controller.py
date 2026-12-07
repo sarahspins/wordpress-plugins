@@ -12,6 +12,21 @@ from controller import FleetPushQueue, MediaStore, StateStore, admin_page, detec
 
 
 class MediaPlaylistTests(unittest.TestCase):
+    def test_add_slide_keeps_order_and_schedule_without_duplicates(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = StateStore(Path(directory) / "state.json")
+            first = {"id": "a" * 32}
+            second = {"id": "b" * 32, "start": "2026-12-08T10:00"}
+            self.assertTrue(store.append_video_slide(first))
+            self.assertTrue(store.append_video_slide(second))
+            revision = store.load()["revision"]
+            self.assertFalse(store.append_video_slide(second))
+            state = store.load()
+            self.assertEqual(revision, state["revision"])
+            slides = json.loads(state["channels"]["video_for_screens"]["source"])["slides"]
+            self.assertEqual([f"/media/{first['id']}", f"/media/{second['id']}"], [slide["source"] for slide in slides])
+            self.assertEqual(second["start"], slides[1]["start"])
+
     def test_removal_preserves_order_and_dates_then_returns_to_standby(self):
         first = f"/media/{'a' * 32}"
         second = {"source": f"/media/{'b' * 32}", "start": "2026-12-07T12:00", "end": ""}
