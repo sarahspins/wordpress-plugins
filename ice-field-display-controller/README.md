@@ -1,5 +1,26 @@
 # Ice & Field Display Controller
 
+### Phone content pilot
+
+The phone web app uses the same playlist as the desktop controller. On Display 01,
+create `mobile-access.json` in the controller state directory with an `origin`
+of `https://<controller-magicdns-name>:8443` and an `editors` array of permitted
+Tailscale sign-in emails. Restart the controller user service, then configure
+`sudo tailscale serve --bg --yes --https=8443 http://127.0.0.1:8789`.
+Open the HTTPS address while connected to Tailscale and add it to the home
+screen in Safari on iPhone or Chrome on Android.
+
+Add trusted operator emails to the `administrators` array to enable **Screen
+controls** in the app. It opens the full controller, including all content
+channels, screen assignments, timed takeovers, and fleet settings. The TV
+power picker sends each command to the selected node via Display 01. Playback
+nodes also need the updated controller to accept those commands from the master.
+
+Before inviting staff, restrict their tailnet grant to TCP 8443 on the
+controller. Keep the existing desktop controller port and SSH restricted to
+administrators. Test tagged playback-node access on Display 03 before changing
+the rest of the fleet.
+
 In the Local Media Library, use **Slide title and schedule** to give an image a
 friendly title. Slide lists use the filename if the title is blank. Removing
 an image also removes it from the node's saved slideshows. An empty slideshow

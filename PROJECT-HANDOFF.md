@@ -27,6 +27,10 @@ Release 1.3 publishes the tested Rink Displays 2.8.25 field-availability calenda
 
 ## Current state
 
+- I&F Displays has a local administrator-only Screen controls view for channel editing, screen assignment, temporary takeovers, and fleet settings. Its TV power picker forwards requests from Display 01 to updated playback nodes. Controller rollout and physical TV verification are pending.
+
+- The phone content pilot has installable iOS and Android app projects using the private Display 01 editor through Tailscale Serve. The iOS project is prepared for developer signing and the Android project still needs its first device build. Phone testing and the separate tagged playback-node access pilot on 03 are pending.
+
 - Display-code cleanup branch `claude/display-cleanup` (unpushed, untested on hardware): the controller and sync service now share a cross-process lock on `state.json` and `media.json`, and node syncs download media before saving, so a takeover or assignment saved mid-sync is no longer overwritten. TV power retries the schedule every five minutes (not every second) while it is unreachable, logs repeated warnings once, and retries a scheduled on/off after 60 seconds when no CEC adapter accepted it. A Pi whose TV lacks 1920×1080 now starts Chromium at the TV's current mode. Display Cloud 0.3.1 deletes stored objects referenced by neither the current nor the previous manifest after one day. Master/cloud addresses now live only in `controller.SYNC_DEFAULTS`.
 
 - The Pi media library has local Add to slideshow and Currently in slideshow controls for Video for Screens. Appends preserve image dates and playlist order and reuse the existing batched push. Deployment is pending.

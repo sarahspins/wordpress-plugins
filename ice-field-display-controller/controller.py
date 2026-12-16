@@ -945,6 +945,29 @@ def request_tv_power(action: str) -> None:
     write_json_atomic(state_directory() / "tv-power-command.json", {"action": action, "requested_at": int(time.time())})
 
 
+def fleet_tv_power(hostname: str, action: str | None = None) -> dict:
+    if action is not None and action not in {"on", "standby"}:
+        raise ValueError("Choose TV on or TV off.")
+    if not hostname or hostname == socket.gethostname():
+        if action is not None:
+            request_tv_power(action)
+            return {"ok": True}
+        return tv_power_status()
+    if load_sync_config().get("mode") != "controller":
+        raise ValueError("Select playback nodes from the master controller.")
+    node = fleet_node(hostname)
+    if not node or node.get("role") != "node":
+        raise ValueError("Select a registered playback node.")
+    address = ipaddress.ip_address(str(node.get("address", "")))
+    if address not in ipaddress.ip_network("100.64.0.0/10"):
+        raise ValueError("The playback node does not have a private Tailscale address.")
+    data = json_bytes({"action": action}) if action is not None else None
+    request = Request(f"http://{address}:8788/api/sync/tv-power", data=data,
+                      headers={"Content-Type": "application/json"})
+    with urlopen(request, timeout=5) as response:
+        return json.loads(response.read(16384))
+
+
 def load_sync_config(public: bool = False) -> dict:
     config = dict(SYNC_DEFAULTS)
     try:
@@ -1037,7 +1060,7 @@ def admin_page(sync_mode: str | None = None) -> bytes:
 <h2>Connected Screens</h2>
 <div id="screens" class="grid"></div>
 {takeover_section}
-<section class="card wide" style="margin-top:24px"><h2>Attached TV power</h2><p class="muted" id="tv-power-detail">Checking HDMI-CEC…</p><button id="tv-power-toggle" type="button" class="secondary" disabled>Checking TV…</button><div id="tv-power-result" class="status" aria-live="polite"></div></section>
+<section class="card wide" style="margin-top:24px"><h2>Attached TV power</h2><label for="tv-power-node">Display node</label><select id="tv-power-node"><option value="">This node</option></select><p class="muted" id="tv-power-detail">Checking HDMI-CEC…</p><button id="tv-power-toggle" type="button" class="secondary" disabled>Checking TV…</button><div id="tv-power-result" class="status" aria-live="polite"></div></section>
 <section class="card wide" style="margin-top:24px"><h2>Fleet synchronization</h2><p class="muted">Display 01 is the master. Other nodes pull shared channels and media every five minutes, with WordPress as their recovery source.</p><div id="fleet-nodes" class="node-list"><p class="muted">Checking attached nodes…</p></div><button id="fleet-push" type="button" class="secondary" hidden>Push updates to playback nodes</button><div id="fleet-push-result" class="status" aria-live="polite"></div><a class="return" href="/sync-settings">Open synchronization settings</a></section>
 <noscript><div class="card">JavaScript is required to manage screen assignments.</div></noscript>
 """
@@ -1051,10 +1074,10 @@ async function loadStatus(){
   document.querySelector('#node').textContent = `${data.state.node.name} · ${data.state.node.id}`;
   document.querySelector('#health').textContent = `${data.outputs.length} connected screen${data.outputs.length === 1 ? '' : 's'}`;
   document.querySelector('#storage').textContent=`Local storage: ${size(data.storage.free)} free of ${size(data.storage.total)}`;
-  renderMedia(data); renderChannels(data); renderScreens(data); renderTvPower(data.tv_power||{}); renderTakeoverMedia(data); document.querySelector('#fleet-push').hidden=data.sync_mode!=='controller'; loadFleetNodes();
+  renderMedia(data); renderChannels(data); renderScreens(data); if(!document.querySelector('#tv-power-node').value)renderTvPower(data.tv_power||{}); renderTakeoverMedia(data); document.querySelector('#fleet-push').hidden=data.sync_mode!=='controller'; loadFleetNodes();
 }
 function fleetScreenMarkup(node,screen,canManage){const labels={schedule:'Schedule',pricing:'Pricing',rules:'Public Skating Rules',video_for_screens:'Video for Screens'},channel=screen.channel||'',custom=!channel&&screen.kind&&screen.kind!=='standby',display=labels[channel]||(custom?'Custom content':'Standby'),customOption=custom?'<option value="__custom" selected disabled>Custom content</option>':'',options=customOption+[['','Standby'],...Object.entries(labels)].map(([value,label])=>`<option value="${value}"${!custom&&value===channel?' selected':''}>${label}</option>`).join(''),takeover=screen.takeover||{},now=Math.floor(Date.now()/1000),takeoverText=takeover.end_at>now?(takeover.start_at<=now?`<div class="node-meta"><strong>Temporary takeover active</strong> until ${new Date(takeover.end_at*1000).toLocaleString()}</div>`:`<div class="node-meta"><strong>Takeover scheduled</strong> for ${new Date(takeover.start_at*1000).toLocaleString()}</div>`):'';return `<div class="fleet-screen"><div><strong>${esc(screen.name||screen.output)}</strong><div class="node-meta">${esc(screen.output)} · Normal display: ${esc(display)}</div>${takeoverText}</div>${canManage?`<select data-fleet-host="${esc(node.hostname)}" data-fleet-output="${esc(screen.output)}" data-saved="${esc(custom?'__custom':channel)}" aria-label="Content shown on ${esc(screen.name||screen.output)}">${options}</select>`:''}<div class="status fleet-screen-status" aria-live="polite"></div></div>`;}
-async function loadFleetNodes(){const root=document.querySelector('#fleet-nodes');try{const response=await fetch('/api/sync/nodes',{cache:'no-store'}),data=await response.json();if(!response.ok)throw new Error(data.error||'Could not read attached nodes.');renderTakeoverScreens(data.nodes||[]);if(!data.nodes.length){root.innerHTML='<p class="muted">No display nodes are registered yet.</p>';return;}const now=Date.now();root.innerHTML=data.nodes.map(node=>{const updated=new Date(Number(node.last_updated)*1000),age=Math.max(0,now-updated.getTime()),master=node.role==='master',current=node.hostname===data.current_hostname,state=master?'Master controller':age>15*60*1000?'Check-in overdue':'Recently synced',dateLabel=master?'Content updated':'Last synced',screens=node.screens||[],screenText=screens.length?`<div class="fleet-screens">${screens.map(screen=>fleetScreenMarkup(node,screen,data.can_manage)).join('')}</div>`:'<div class="node-meta">Screens: Not named yet</div>';return `<div class="node-row${current?' current':''}"><div><strong>${esc(node.hostname)}</strong>${current?'<span class="current-node">Current node</span>':''}<div class="node-meta">${master?'Master':'Playback node'} · Revision ${Number(node.revision)||0} · ${esc(node.address||'Private network')}</div>${screenText}</div><div class="node-age"><strong>${state}</strong><div class="node-meta">${dateLabel} ${updated.toLocaleString()}</div></div></div>`;}).join('');root.querySelectorAll('[data-fleet-host]').forEach(select=>select.addEventListener('change',saveFleetAssignment));}catch(error){root.innerHTML=`<p class="error">${esc(error.message)}</p>`;}}
+async function loadFleetNodes(){const root=document.querySelector('#fleet-nodes');try{const response=await fetch('/api/sync/nodes',{cache:'no-store'}),data=await response.json();if(!response.ok)throw new Error(data.error||'Could not read attached nodes.');renderTakeoverScreens(data.nodes||[]);renderTvPowerNodes(data);if(!data.nodes.length){root.innerHTML='<p class="muted">No display nodes are registered yet.</p>';return;}const now=Date.now();root.innerHTML=data.nodes.map(node=>{const updated=new Date(Number(node.last_updated)*1000),age=Math.max(0,now-updated.getTime()),master=node.role==='master',current=node.hostname===data.current_hostname,state=master?'Master controller':age>15*60*1000?'Check-in overdue':'Recently synced',dateLabel=master?'Content updated':'Last synced',screens=node.screens||[],screenText=screens.length?`<div class="fleet-screens">${screens.map(screen=>fleetScreenMarkup(node,screen,data.can_manage)).join('')}</div>`:'<div class="node-meta">Screens: Not named yet</div>';return `<div class="node-row${current?' current':''}"><div><strong>${esc(node.hostname)}</strong>${current?'<span class="current-node">Current node</span>':''}<div class="node-meta">${master?'Master':'Playback node'} · Revision ${Number(node.revision)||0} · ${esc(node.address||'Private network')}</div>${screenText}</div><div class="node-age"><strong>${state}</strong><div class="node-meta">${dateLabel} ${updated.toLocaleString()}</div></div></div>`;}).join('');root.querySelectorAll('[data-fleet-host]').forEach(select=>select.addEventListener('change',saveFleetAssignment));}catch(error){root.innerHTML=`<p class="error">${esc(error.message)}</p>`;}}
 function renderTakeoverMedia(data){const root=document.querySelector('#takeover-media');if(!root)return;root.innerHTML=(data.media||[]).filter(item=>item.kind==='image'||item.kind==='video').map(item=>`<label class="takeover-choice"><input type="checkbox" value="${esc(item.url)}" data-kind="${esc(item.kind)}"><span>${esc(item.title||item.name)} <small>(${esc(item.kind)})</small></span></label>`).join('')||'<p class="muted">Upload takeover media to the Local Media Library first.</p>';}
 function renderTakeoverScreens(nodes){const select=document.querySelector('#takeover-screen');if(!select)return;const previous=select.value,options=[];(nodes||[]).forEach(node=>(node.screens||[]).forEach(screen=>options.push(`<option value="${esc(JSON.stringify({hostname:node.hostname,output:screen.output}))}">${esc(screen.name||screen.output)} — ${esc(node.hostname)}</option>`)));select.innerHTML=options.join('')||'<option value="">No fleet screens found</option>';if([...select.options].some(option=>option.value===previous))select.value=previous;}
 function takeoverPayload(action='schedule'){const target=JSON.parse(document.querySelector('#takeover-screen').value||'{}'),selected=[...document.querySelectorAll('#takeover-media input:checked')],duration=Math.max(1,Math.min(10080,Number(document.querySelector('#takeover-duration').value)||60)),startValue=document.querySelector('#takeover-start').value,startAt=startValue?Math.floor(new Date(startValue).getTime()/1000):Math.floor(Date.now()/1000);if(!target.hostname||!target.output)throw new Error('Choose a screen.');if(action==='cancel')return {...target,action};if(!selected.length)throw new Error('Choose takeover media.');const kinds=selected.map(option=>option.dataset.kind);if(selected.length>1&&kinds.some(kind=>kind!=='image'))throw new Error('A slideshow can contain images only.');let kind=selected.length>1?'slideshow':kinds[0],source=selected[0].value;if(kind==='slideshow'){const hold=Math.max(2,Math.min(120,Number(document.querySelector('#takeover-hold').value)||8));source=JSON.stringify({slides:selected.map(option=>option.value),seconds:hold});}return {...target,action,kind,source,start_at:startAt,end_at:startAt+duration*60};}
@@ -1062,7 +1085,39 @@ async function saveTakeover(action='schedule'){const result=document.querySelect
 async function saveFleetAssignment(event){const select=event.currentTarget,status=select.closest('.fleet-screen').querySelector('.fleet-screen-status'),previous=select.dataset.saved||'';select.disabled=true;status.className='status fleet-screen-status';status.textContent='Updating screen…';try{const response=await fetch('/api/sync/assignment',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({hostname:select.dataset.fleetHost,output:select.dataset.fleetOutput,channel:select.value})}),data=await response.json();if(!response.ok)throw new Error(data.error||'Could not change this screen.');select.dataset.saved=select.value;status.classList.add('success');status.textContent='Screen updated.';setTimeout(loadFleetNodes,1500);}catch(error){select.value=previous;status.classList.add('error');status.textContent=error.message;}finally{select.disabled=false;}}
 async function pushFleetSync(){const button=document.querySelector('#fleet-push'),result=document.querySelector('#fleet-push-result');button.disabled=true;result.className='status';result.textContent='Requesting updates…';try{const response=await fetch('/api/sync/push',{method:'POST'}),data=await response.json();if(!response.ok)throw new Error(data.error||'Could not request node updates.');const successful=(data.results||[]).filter(item=>item.ok).length,failed=(data.results||[]).length-successful;result.classList.add(failed?'error':'success');result.textContent=`Update requested on ${successful} node${successful===1?'':'s'}${failed?`; ${failed} could not be reached`:''}.`;setTimeout(loadFleetNodes,2500);}catch(error){result.classList.add('error');result.textContent=error.message;}finally{button.disabled=false;}}
 function renderTvPower(power){const button=document.querySelector('#tv-power-toggle'),detail=document.querySelector('#tv-power-detail');if(!power.available){button.disabled=true;button.textContent='HDMI-CEC unavailable';detail.textContent=power.message||'This Pi does not currently have an HDMI-CEC connection.';return;}button.disabled=false;button.dataset.action=power.state==='on'?'standby':'on';button.textContent=power.state==='on'?'Turn TV off':'Turn TV on';const mode=power.mode==='manual'?'Manual override active':'Following rink schedule';const next=power.next_transition?` Next automatic transition: ${new Date(power.next_transition).toLocaleString()}.`:'';detail.textContent=`${mode}. Last requested state: ${power.state==='standby'?'off':power.state}.${next}`;}
-async function toggleTvPower(){const button=document.querySelector('#tv-power-toggle'),result=document.querySelector('#tv-power-result'),action=button.dataset.action;button.disabled=true;result.className='status';result.textContent=action==='on'?'Requesting TV power on…':'Requesting TV standby…';try{const response=await fetch('/api/tv-power',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action})}),data=await response.json();if(!response.ok)throw new Error(data.error||'Could not control the TV.');result.classList.add('success');result.textContent=action==='on'?'TV power-on requested.':'TV standby requested.';setTimeout(loadStatus,1800);}catch(error){result.classList.add('error');result.textContent=error.message;button.disabled=false;}}
+function renderTvPowerNodes(data){
+  const picker=document.querySelector('#tv-power-node'),previous=picker.value;
+  picker.replaceChildren(new Option('This node',''));
+  if(data.can_manage)for(const node of data.nodes||[]){
+    if(node.hostname!==data.current_hostname)picker.add(new Option(node.hostname,node.hostname));
+  }
+  picker.value=[...picker.options].some(option=>option.value===previous)?previous:'';
+}
+async function loadTvPower(){
+  const picker=document.querySelector('#tv-power-node'),hostname=picker.value;
+  try {
+    const response=await fetch('/api/tv-power?hostname='+encodeURIComponent(hostname),{cache:'no-store'});
+    const power=await response.json();
+    if(!response.ok)throw new Error(power.error||'Could not read TV power.');
+    if(picker.value===hostname)renderTvPower(power);
+  } catch(error){
+    if(picker.value===hostname)renderTvPower({available:false,message:error.message});
+  }
+}
+async function toggleTvPower(){
+  const button=document.querySelector('#tv-power-toggle'),result=document.querySelector('#tv-power-result');
+  const picker=document.querySelector('#tv-power-node'),hostname=picker.value,action=button.dataset.action;
+  button.disabled=true;picker.disabled=true;result.className='status';result.textContent='Sending TV command…';
+  try {
+    const response=await fetch('/api/tv-power',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({hostname,action})});
+    const data=await response.json();
+    if(!response.ok)throw new Error(data.error||'Could not control the TV.');
+    result.classList.add('success');
+    result.textContent=action==='on'?'TV power-on requested.':'TV standby requested.';
+    setTimeout(loadTvPower,1800);
+  } catch(error){result.classList.add('error');result.textContent=error.message;button.disabled=false;}
+  finally{picker.disabled=false;}
+}
 function renderMedia(data){
   const root=document.querySelector('#media-items');root.innerHTML='';
   const videoChannel=data.state.channels.video_for_screens;
@@ -1165,6 +1220,12 @@ async function removeMedia(item,card){
 }
 document.querySelector('#media-upload').addEventListener('click',uploadMedia);
 document.querySelector('#tv-power-toggle').addEventListener('click',toggleTvPower);
+document.querySelector('#tv-power-node').addEventListener('change',()=>{
+  document.querySelector('#tv-power-toggle').disabled=true;
+  document.querySelector('#tv-power-detail').textContent='Checking HDMI-CEC…';
+  document.querySelector('#tv-power-result').textContent='';
+  loadTvPower();
+});
 document.querySelector('#fleet-push').addEventListener('click',pushFleetSync);
 const takeoverSave=document.querySelector('#takeover-save'),takeoverCancel=document.querySelector('#takeover-cancel'),takeoverStart=document.querySelector('#takeover-start');
 if(takeoverSave){takeoverSave.addEventListener('click',()=>saveTakeover('schedule'));takeoverCancel.addEventListener('click',()=>saveTakeover('cancel'));const now=new Date(Date.now()-new Date().getTimezoneOffset()*60000);takeoverStart.value=now.toISOString().slice(0,16);}
@@ -1294,6 +1355,13 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/revision":
             self.send_bytes(json_bytes({"revision": effective_revision(self.store.load())}), "application/json")
             return
+        if path == "/api/tv-power":
+            try:
+                hostname = parse_qs(urlparse(self.path).query).get("hostname", [""])[0]
+                self.send_bytes(json_bytes(fleet_tv_power(hostname)), "application/json")
+            except (ValueError, OSError) as error:
+                self.send_bytes(json_bytes({"error": str(error)}), "application/json", HTTPStatus.BAD_GATEWAY)
+            return
         if path == "/api/schedule/snapshot":
             from tv_power import load_config, schedule_snapshot
 
@@ -1420,7 +1488,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 length = min(int(self.headers.get("Content-Length", "0")), 4096)
                 payload = json.loads(self.rfile.read(length).decode("utf-8"))
-                request_tv_power(str(payload.get("action", "")))
+                fleet_tv_power(str(payload.get("hostname", "")), str(payload.get("action", "")))
                 self.send_bytes(json_bytes({"ok": True}), "application/json", HTTPStatus.ACCEPTED)
             except (ValueError, TypeError, json.JSONDecodeError, OSError) as error:
                 self.send_bytes(json_bytes({"ok": False, "error": str(error)}), "application/json", HTTPStatus.BAD_REQUEST)
@@ -1648,11 +1716,31 @@ class SyncHandler(Handler):
         master = urlparse(str(load_sync_config().get("primary_manifest_url", ""))).hostname
         return bool(master and self.client_address[0] == master)
 
+    def handle_tv_power(self, write: bool = False) -> None:
+        if load_sync_config().get("mode") != "node" or not self.allowed_master_client():
+            self.send_error(HTTPStatus.FORBIDDEN)
+            return
+        try:
+            result = tv_power_status()
+            if write:
+                length = min(int(self.headers.get("Content-Length", "0")), 4096)
+                payload = json.loads(self.rfile.read(length))
+                if not result.get("available"):
+                    raise ValueError("HDMI-CEC is unavailable on this node.")
+                request_tv_power(str(payload.get("action", "")))
+                result = {"ok": True}
+            self.send_bytes(json_bytes(result), "application/json", HTTPStatus.ACCEPTED if write else HTTPStatus.OK)
+        except (ValueError, TypeError, AttributeError, OSError) as error:
+            self.send_bytes(json_bytes({"error": str(error)}), "application/json", HTTPStatus.BAD_REQUEST)
+
     def do_GET(self) -> None:
         if not self.allowed_client():
             self.send_error(HTTPStatus.FORBIDDEN)
             return
         path = self.path.split("?", 1)[0]
+        if path == "/api/sync/tv-power":
+            self.handle_tv_power()
+            return
         if path == "/api/sync/manifest":
             self.send_bytes(json_bytes(self.media.sync_manifest(self.store.load())), "application/json")
             return
@@ -1669,6 +1757,9 @@ class SyncHandler(Handler):
             self.send_error(HTTPStatus.FORBIDDEN)
             return
         path = self.path.split("?", 1)[0]
+        if path == "/api/sync/tv-power":
+            self.handle_tv_power(write=True)
+            return
         if path == "/api/sync/assignment" and load_sync_config().get("mode") == "node":
             if not self.allowed_master_client():
                 self.send_error(HTTPStatus.FORBIDDEN)
@@ -1722,6 +1813,108 @@ class SyncHandler(Handler):
         self.send_error(HTTPStatus.METHOD_NOT_ALLOWED)
 
 
+class MobileHandler(Handler):
+    """Phone editor and administrator endpoints behind Tailscale Serve."""
+
+    admin_reads = {"/controls", "/sync-settings", "/api/sync/settings", "/api/tv-power"}
+    admin_writes = {"/api/assign", "/api/channel", "/api/media/schedule", "/api/sync/assignment",
+                    "/api/sync/settings", "/api/sync/now", "/api/sync/takeover", "/api/tv-power"}
+
+    def authorize(self, write: bool = False) -> bool:
+        try:
+            config = json.loads((state_directory() / "mobile-access.json").read_text(encoding="utf-8"))
+            admins = config.get("administrators", [])
+            editors = config.get("editors", [])
+            if not isinstance(admins, list) or not isinstance(editors, list):
+                raise ValueError("Invalid mobile access list.")
+            privileged = self.command == "DELETE" or urlparse(self.path).path in self.admin_reads | self.admin_writes
+            people = admins if privileged else editors + admins
+            origin = config["origin"]
+            parsed = urlparse(origin)
+            login = self.headers.get("Tailscale-User-Login", "").strip().casefold()
+            self.mobile_admin = login in {person.strip().casefold() for person in admins if isinstance(person, str)}
+            allowed = (
+                self.client_address[0] == "127.0.0.1"
+                and parsed.scheme == "https"
+                and parsed.hostname and parsed.hostname.endswith(".ts.net")
+                and origin == f"https://{parsed.hostname}:8443"
+                and isinstance(people, list) and login
+                and login in {person.strip().casefold() for person in people if isinstance(person, str)}
+                and self.headers.get("Host", "").lower() == parsed.netloc
+                and (not write or self.headers.get("Origin") == origin)
+                and load_sync_config().get("mode") == "controller"
+            )
+        except (OSError, ValueError, TypeError, KeyError):
+            allowed = False
+        if not allowed:
+            self.send_bytes(json_bytes({"error": "Display content access denied."}), "application/json", HTTPStatus.FORBIDDEN)
+        return bool(allowed)
+
+    def do_GET(self) -> None:
+        if not self.authorize():
+            return
+        path = urlparse(self.path).path
+        if path == "/":
+            page = Path(__file__).with_name("mobile.html")
+            controls = b'<a href="/controls">Screen controls</a>' if self.mobile_admin else b""
+            self.send_bytes(page.read_bytes().replace(b"<!-- CONTROL_LINK -->", controls), "text/html; charset=utf-8")
+        elif path == "/controls":
+            self.send_bytes(admin_page("controller"), "text/html; charset=utf-8")
+        elif path == "/manifest.webmanifest":
+            self.send_bytes(json_bytes({
+                "name": "Ice & Field Displays", "short_name": "Displays",
+                "start_url": "/", "display": "standalone", "theme_color": "#043c5e",
+                "background_color": "#f1f5f8",
+                "icons": [{"src": "/assets/ice-and-field-logo-white.svg", "sizes": "any", "type": "image/svg+xml"}],
+            }), "application/manifest+json")
+        elif path in self.admin_reads or path in {"/api/status", "/api/sync/nodes", "/favicon.ico",
+                      "/assets/ice-and-field-logo-white.svg", "/assets/ice-and-field-logo-white.png"} or path.startswith("/media/"):
+            super().do_GET()
+        else:
+            self.send_error(HTTPStatus.NOT_FOUND)
+
+    def do_POST(self) -> None:
+        if not self.authorize(write=True):
+            return
+        parsed = urlparse(self.path)
+        if parsed.path == "/api/media/remove-slide":
+            try:
+                length = min(int(self.headers.get("Content-Length", "0")), 4096)
+                media_id = json.loads(self.rfile.read(length)).get("id", "")
+                if not isinstance(media_id, str) or not MEDIA_ID_RE.fullmatch(media_id):
+                    raise ValueError("Invalid image.")
+                with self.store.lock:
+                    channel = self.store.load()["channels"]["video_for_screens"]
+                    settings = slideshow_settings(channel)
+                    if settings:
+                        slides = [slide for slide in settings["slides"] if slide_source(slide) != f"/media/{media_id}"]
+                        if len(slides) != len(settings["slides"]):
+                            settings["slides"] = slides
+                            self.store.save_channel("video_for_screens", "slideshow" if slides else "standby", json.dumps(settings))
+                            self.fleet_push.schedule()
+                self.send_bytes(json_bytes({"ok": True}), "application/json")
+            except (ValueError, TypeError, AttributeError, OSError) as error:
+                self.send_bytes(json_bytes({"error": str(error)}), "application/json", HTTPStatus.BAD_REQUEST)
+        elif parsed.path in self.admin_writes or parsed.path in {"/api/media/title", "/api/media/add-slide", "/api/sync/push"}:
+            super().do_POST()
+        elif parsed.path == "/api/media/upload":
+            filename = parse_qs(parsed.query).get("filename", [""])[0]
+            if self.mobile_admin or Path(filename).suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}:
+                super().do_POST()
+            else:
+                self.send_error(HTTPStatus.BAD_REQUEST, "Choose a PNG, JPEG, or WebP image.")
+        else:
+            self.send_error(HTTPStatus.NOT_FOUND)
+
+    def do_DELETE(self) -> None:
+        if self.authorize(write=True):
+            super().do_DELETE()
+
+    def do_HEAD(self) -> None:
+        if self.authorize():
+            super().do_HEAD()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", default="127.0.0.1")
@@ -1735,6 +1928,9 @@ def main() -> None:
     sync_server = ThreadingHTTPServer(("0.0.0.0", 8788), SyncHandler)
     threading.Thread(target=sync_server.serve_forever, name="fleet-sync-feed", daemon=True).start()
     server = ThreadingHTTPServer((args.host, args.port), Handler)
+    if (state_directory() / "mobile-access.json").is_file():
+        mobile_server = ThreadingHTTPServer(("127.0.0.1", 8789), MobileHandler)
+        threading.Thread(target=mobile_server.serve_forever, name="mobile-content", daemon=True).start()
     threading.Thread(target=Handler.fleet_push.run, name="media-fleet-push", daemon=True).start()
     print(f"{APP_NAME} {VERSION} listening on http://{args.host}:{args.port}; private fleet feed on port 8788", flush=True)
     server.serve_forever()
