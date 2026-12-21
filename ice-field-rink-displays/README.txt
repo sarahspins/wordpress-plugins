@@ -1,4 +1,8 @@
-Ice & Field Rink Displays v2.8.30
+Ice & Field Rink Displays v2.8.32
+
+Version 2.8.32 keeps the Public Skating-only calendar timeline visible through at least 11 PM in Day and Week views, including dates with no Public Skating sessions.
+
+Version 2.8.31 adds a locked Public Skating calendar through `[rink_schedule_calendar view="week" session_type="public-skating"]`. The filter stays active across dates, rinks, and Day/Week views, even when there are no matching events. The `rink_schedule_list` alias accepts the same option.
 
 Version 2.8.30 adds a compact Fleet Status panel to Video for Screens. It shows each reported Pi as Online or Last seen, followed by its friendly screen name and assigned content. Display 01 publishes this read-only snapshot through Display Cloud, so the WordPress host does not need direct Tailscale access.
 

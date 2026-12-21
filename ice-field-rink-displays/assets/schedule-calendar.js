@@ -205,8 +205,9 @@
         }
 
         function matchesSession(event) {
-            if (state.sessionType === 'all') return true;
-            return eventCategories(event).indexOf(state.sessionType) !== -1;
+            var sessionType = config.lockedSession || state.sessionType;
+            if (sessionType === 'all') return true;
+            return eventCategories(event).indexOf(sessionType) !== -1;
         }
 
         function sessionColorIndex(event) {
@@ -327,11 +328,12 @@
                 return Number.isFinite(value);
             });
 
-            if (!ends.length) return { startHour: 5, endHour: 22 };
+            var minimumEndHour = config.lockedSession === 'Public Skating' ? 23 : 0;
+            if (!ends.length) return { startHour: 5, endHour: minimumEndHour || 22 };
 
             var startHour = 5;
             var endHour = Math.min(24, Math.ceil(Math.max.apply(Math, ends) / 60));
-            if (endHour - startHour < 6) endHour = Math.min(24, startHour + 6);
+            endHour = Math.max(endHour, startHour + 6, minimumEndHour);
             return { startHour: startHour, endHour: endHour };
         }
 
@@ -368,8 +370,12 @@
                 escapeHtml(visibleCount) + ' schedule ' + (visibleCount === 1 ? 'item' : 'items') + ' for ' + escapeHtml(prettyDate(day.date)) + '.</p>';
 
             if (!visibleCount) {
-                content.innerHTML = summary + '<div class="ifrd-calendar-empty">No events scheduled.</div>';
-                return;
+                summary += '<div class="ifrd-calendar-empty">' +
+                    (config.lockedSession ? 'No Public Skating sessions scheduled.' : 'No events scheduled.') + '</div>';
+                if (!config.lockedSession) {
+                    content.innerHTML = summary;
+                    return;
+                }
             }
 
             var noticeHtml = notices.map(function (event) {

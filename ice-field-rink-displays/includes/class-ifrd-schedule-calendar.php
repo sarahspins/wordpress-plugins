@@ -110,11 +110,14 @@ class IFRD_Schedule_Calendar {
         $o = $this->opts();
         $atts = shortcode_atts(array(
             'view' => $o['calendar_default_view'] ?? 'week',
+            'session_type' => '',
             'title' => $o['display_title'] ?? 'Rink Schedule',
             'subtitle' => 'Browse Gold and Silver rink events by day or week.',
         ), $atts, 'rink_schedule_calendar');
 
         $view = in_array($atts['view'], array('day', 'week'), true) ? $atts['view'] : 'week';
+        $locked_session = $atts['session_type'] === 'public-skating' ? 'Public Skating' : '';
+        $show_session_selector = $locked_session === '' && !empty($o['calendar_session_selector']);
         $today = new DateTimeImmutable('now', $this->timezone());
         $id = 'ifrd-calendar-' . wp_generate_password(8, false, false);
         $initial_payload = $this->cached_week_snapshot($this->week_start_for($today->format('Y-m-d')));
@@ -131,6 +134,7 @@ class IFRD_Schedule_Calendar {
             'canRefresh' => current_user_can('edit_pages'),
             'initialDate' => $today->format('Y-m-d'),
             'initialView' => $view,
+            'lockedSession' => $locked_session,
             'refreshMs' => max(60, absint($o['refresh_seconds'] ?? 300)) * 1000,
             'goldTitle' => $o['gold_title'] ?? 'Gold Rink',
             'silverTitle' => $o['silver_title'] ?? 'Silver Rink',
@@ -151,7 +155,7 @@ class IFRD_Schedule_Calendar {
                 </div>
             </header>
 
-            <div class="ifrd-calendar-controls<?php echo empty($o['calendar_session_selector']) ? ' without-session-selector' : ''; ?>">
+            <div class="ifrd-calendar-controls<?php echo $show_session_selector ? '' : ' without-session-selector'; ?>">
                 <label>
                     <span>Date</span>
                     <input type="date" data-calendar-date value="<?php echo esc_attr($today->format('Y-m-d')); ?>">
@@ -164,7 +168,7 @@ class IFRD_Schedule_Calendar {
                         <option value="silver"><?php echo esc_html($o['silver_title'] ?? 'Silver Rink'); ?></option>
                     </select>
                 </label>
-                <?php if (!empty($o['calendar_session_selector'])): ?>
+                <?php if ($show_session_selector): ?>
                     <label>
                         <span>Session Type</span>
                         <select data-calendar-session>

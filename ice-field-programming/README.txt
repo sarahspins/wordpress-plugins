@@ -1,6 +1,6 @@
 === Ice & Field Programming ===
 Contributors: iceandfield
-Stable tag: 1.9.2.8
+Stable tag: 1.9.2.10
 Requires at least: 6.4
 Requires PHP: 7.4
 Requires Plugins: ice-field-dash-connector
@@ -301,6 +301,12 @@ The maintained development roadmap is included in ROADMAP.md.
 * 2.0: opt-in automatic import for explicitly enabled Season families, followed by clear success or needs-review announcement emails.
 
 == Changelog ==
+
+= 1.9.2.10 =
+* Adds opt-in daily Program cleanup under Programming → Monitoring. Published Programs with a valid end date and a linked non-Production Season move to Draft after a configurable delay, defaulting to 30 days.
+
+= 1.9.2.9 =
+* Show the daily rate on paid camp cards with a known day count. Multi-day camps also show the full session total.
 
 = 1.9.1.10 =
 

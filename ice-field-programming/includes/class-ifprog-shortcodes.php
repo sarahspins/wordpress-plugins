@@ -550,6 +550,11 @@ class IFPROG_Shortcodes {
         $is_drop_in = self::object_matches_terms($post_id, 'ifprog_format', ['drop-in']);
         $is_camp = self::object_matches_terms($post_id, 'ifprog_format', ['camp']);
         $numeric_price = preg_replace('/[^0-9.\-]/', '', (string) $price);
+        $camp_daily_price = '';
+        if ($is_camp && $weeks > 0 && ($duration_unit === 'day' || $is_single_class)
+            && is_numeric($numeric_price) && (float) $numeric_price > 0) {
+            $camp_daily_price = self::currency((float) $numeric_price / $weeks);
+        }
         $is_free_one_day = $is_single_class
             && $numeric_price !== ''
             && is_numeric($numeric_price)
@@ -624,7 +629,19 @@ class IFPROG_Shortcodes {
             </div>
             <?php if ($show_price): ?>
                 <div class="ifprog-class__price">
-                    <?php if ($drop_in_unit_price !== ''): ?>
+                    <?php if ($camp_daily_price !== ''): ?>
+                        <span class="ifprog-class__price-value ifprog-class__price-value--drop-in">
+                            <span class="ifprog-class__price-option">
+                                <strong><?php echo esc_html($camp_daily_price); ?></strong>
+                                <em class="ifprog-class__price-duration">per day</em>
+                            </span>
+                            <?php if (!$is_single_class): ?>
+                                <span class="ifprog-class__price-option">
+                                    <em class="ifprog-class__price-duration"><?php echo esc_html($price); ?> total for <?php echo esc_html($weeks); ?> days</em>
+                                </span>
+                            <?php endif; ?>
+                        </span>
+                    <?php elseif ($drop_in_unit_price !== ''): ?>
                         <span class="ifprog-class__label">Drop-In Pricing</span>
                         <span class="ifprog-class__price-value ifprog-class__price-value--drop-in">
                             <span class="ifprog-class__price-option">

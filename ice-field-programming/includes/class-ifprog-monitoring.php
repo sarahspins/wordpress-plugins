@@ -21,6 +21,50 @@ class IFPROG_Monitoring {
         add_action('update_option_' . self::OPTION, [__CLASS__, 'settings_updated'], 10, 3);
         add_action('init', [__CLASS__, 'ensure_automatic_sync_schedule']);
         add_action(self::AUTOMATIC_SYNC_HOOK, [__CLASS__, 'run_automatic_season_sync']);
+        add_action(self::AUTOMATIC_SYNC_HOOK, [__CLASS__, 'archive_ended_programs'], 20);
+    }
+
+    public static function archive_ended_programs() {
+        $settings = self::settings();
+        if (empty($settings['archive_ended_programs'])) return;
+
+        $cutoff = current_datetime()->modify('-' . absint($settings['archive_after_days']) . ' days')->getTimestamp();
+        $programs = get_posts([
+            'post_type' => 'ifprog_program',
+            'post_status' => 'publish',
+            'posts_per_page' => -1,
+            'fields' => 'ids',
+            'orderby' => 'ID',
+            'order' => 'ASC',
+            'suppress_filters' => true,
+        ]);
+        $archived = 0;
+        foreach ($programs as $program_id) {
+            if (get_post_status($program_id) !== 'publish') continue;
+            $season_id = absint(IFPROG_Fields::get($program_id, 'season_id'));
+            if (!$season_id || get_post_type($season_id) !== 'ifprog_season'
+                || get_post_meta($season_id, '_ifprog_is_production', true) === '1') continue;
+
+            $end_date = (string) IFPROG_Fields::get($program_id, 'end_date');
+            if (!preg_match('/^(\d{4})-(\d{2})-(\d{2})$/D', $end_date, $date)
+                || !checkdate((int) $date[2], (int) $date[3], (int) $date[1])) continue;
+            $end = IFPROG_Status::timestamp($end_date, true);
+            if (!$end || $end >= $cutoff) continue;
+
+            $result = wp_update_post(['ID' => $program_id, 'post_status' => 'draft'], true);
+            if (is_wp_error($result)) {
+                IFPROG_Audit::record('program_archive_failed', $result->get_error_message(), [
+                    'source' => 'monitoring', 'severity' => 'error', 'season_id' => $season_id,
+                    'context' => ['program_id' => $program_id],
+                ]);
+            } elseif ($result) {
+                IFPROG_Audit::record('program_archived', 'An ended Program was moved to Draft.', [
+                    'source' => 'monitoring', 'severity' => 'success', 'season_id' => $season_id,
+                    'context' => ['program_id' => $program_id, 'end_date' => $end_date],
+                ]);
+                if (++$archived >= 50) break;
+            }
+        }
     }
 
     public static function install() {
@@ -244,6 +288,8 @@ class IFPROG_Monitoring {
             'refresh_imported' => 1,
             'notification_email' => sanitize_email((string) get_option('admin_email', '')),
             'audit_retention_days' => 180,
+            'archive_ended_programs' => 0,
+            'archive_after_days' => 30,
             'families' => [
                 [
                     'id' => 'learn-to-skate',
@@ -328,6 +374,8 @@ class IFPROG_Monitoring {
             'refresh_imported' => !empty($input['refresh_imported']) ? 1 : 0,
             'notification_email' => $notification_email,
             'audit_retention_days' => max(30, min(365, absint($input['audit_retention_days'] ?? $defaults['audit_retention_days']))),
+            'archive_ended_programs' => !empty($input['archive_ended_programs']) ? 1 : 0,
+            'archive_after_days' => max(1, min(365, absint($input['archive_after_days'] ?? $defaults['archive_after_days']))),
             'families' => $families,
         ];
     }
@@ -344,6 +392,8 @@ class IFPROG_Monitoring {
             'refresh_imported' => 'imported Season refreshes',
             'notification_email' => 'notification email',
             'audit_retention_days' => 'activity retention',
+            'archive_ended_programs' => 'automatic Program cleanup',
+            'archive_after_days' => 'Program cleanup delay',
             'families' => 'Season families',
         ];
         foreach ($labels as $key => $label) {
@@ -457,6 +507,14 @@ class IFPROG_Monitoring {
                             <td><input id="ifprog-monitoring-retention" class="small-text" type="number" min="30" max="365" name="<?php echo esc_attr(self::OPTION); ?>[audit_retention_days]" value="<?php echo esc_attr($settings['audit_retention_days']); ?>"> days</td>
                         </tr>
                     </table>
+                </section>
+
+                <section class="ifprog-card">
+                    <h2>Automatic Program cleanup</h2>
+                    <p><label><input type="checkbox" name="<?php echo esc_attr(self::OPTION); ?>[archive_ended_programs]" value="1" <?php checked(!empty($settings['archive_ended_programs'])); ?>> Move ended Programs to Draft</label></p>
+                    <p><label for="ifprog-archive-after">Days after the Program end date</label>
+                    <input id="ifprog-archive-after" class="small-text" type="number" min="1" max="365" name="<?php echo esc_attr(self::OPTION); ?>[archive_after_days]" value="<?php echo esc_attr($settings['archive_after_days']); ?>"></p>
+                    <p class="description">Runs daily for published Programs with a valid end date and a linked Season. Production Seasons are excluded. Drafts can be republished from the Programs list.</p>
                 </section>
 
                 <section class="ifprog-card">

@@ -13,17 +13,17 @@ Last updated: December 7, 2026
 
 ## Current published release
 
-GitHub release: `release-1.3`
+GitHub release: `release-1.4`
 
 | Component | Published version |
 | --- | ---: |
 | Dash Connector | 1.7.25 |
-| Programming | 1.9.2.8 |
+| Programming | 1.9.2.10 |
 | Productions | 3.7.1 |
-| Rink Displays | 2.8.25 |
+| Rink Displays | 2.8.32 |
 | Productions Theme | 1.6.8 |
 
-Release 1.3 publishes the tested Rink Displays 2.8.25 field-availability calendar and full-width Schedule Display banner alongside the unchanged Dash Connector 1.7.25, Programming 1.9.2.8, Productions 3.7.1, and Productions Theme 1.6.8 packages. Elementor Slide Scheduler remains outside the combined updater pending compatibility testing.
+Release 1.4 packages Sarah's tested Programming 1.9.2.10 and Rink Displays 2.8.32 builds. Programming adds daily camp pricing and opt-in cleanup of ended Programs. Rink Displays adds the locked Public Skating calendar through at least 11 PM, uncropped TV banners, and the latest slideshow controls. Dash Connector, Productions, and Productions Theme retain their Release 1.3 versions. Display Cloud and Elementor Slide Scheduler remain separate from the suite updater.
 
 ## Current state
 

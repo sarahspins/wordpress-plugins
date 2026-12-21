@@ -78,7 +78,9 @@ class IFRD_Shortcodes_Page {
                         </tbody>
                     </table>
                     <h3>Compatibility alias</h3>
-                    <p><code>[rink_schedule_list]</code> is an alias for the same selectable calendar and accepts the same <code>view</code>, <code>title</code>, and <code>subtitle</code> attributes.</p>
+                    <p><code>[rink_schedule_list]</code> is an alias and accepts the same attributes.</p>
+                    <p>Use <code>session_type="public-skating"</code> to show only Public Skating and hide the Session Type selector.</p>
+                    <?php echo $this->shortcode_example('[rink_schedule_calendar view="week" session_type="public-skating" title="Public Skating"]'); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped ?>
                     <?php echo $this->shortcode_example('[rink_schedule_list view="week"]'); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped ?>
                     <p><strong>Session Type filter:</strong> The selector is generated automatically from categories found in the selected week, including Freestyle, Stick &amp; Puck, Public Skating, Private Hockey / Coaches Ice, Hockey, Learn to Skate, Camps, Specialty Classes, and Other. It can be hidden under <a href="<?php echo esc_url(admin_url('admin.php?page=ifrd-schedule-display')); ?>">Displays → Schedule Display</a>.</p>
                     <p><strong>Event colors:</strong> Adjust Calendar Event Color Strength under <a href="<?php echo esc_url(admin_url('admin.php?page=ifrd-schedule-display')); ?>">Displays → Schedule Display</a>. The default 50% setting mutes both Dash-provided colors and fallback category colors.</p>

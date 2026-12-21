@@ -1,5 +1,13 @@
 # Ice & Field Programming Changelog
 
+## 1.9.2.10
+
+- Adds opt-in daily cleanup of ended Programs under Programming → Monitoring. Eligible Programs move to Draft after 30 days by default and the Activity Log records each change. Production Seasons are excluded.
+
+## 1.9.2.9
+
+- Show the daily rate on paid camp cards with a known day count, with the full session total below it for multi-day camps.
+
 ## 1.9.2.8
 
 - Adds individual Sport selectors for Teams/classes and standalone Levels in the import review, preselected from existing local classifications or mapped Dash values.
