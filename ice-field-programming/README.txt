@@ -1,6 +1,6 @@
 === Ice & Field Programming ===
 Contributors: iceandfield
-Stable tag: 1.9.2.10
+Stable tag: 1.9.5
 Requires at least: 6.4
 Requires PHP: 7.4
 Requires Plugins: ice-field-dash-connector
@@ -10,6 +10,8 @@ Manage seasons, program groups, levels, classes, leagues, camps, clinics, and pu
 == Description ==
 
 Ice & Field Programming is the public program and registration module for the main Ice & Field website.
+
+Version 1.9.5 displays “Registration now open” during an open registration window. In an import review, Select new selects eligible offerings marked for creation. For imported non-Production Seasons, Sync missing skips the selection screen and creates missing eligible offerings as drafts, inheriting Season categories. Unrecognized Sports are skipped for review. Existing parent Season and Level Dash facts may refresh; existing classes and local presentation remain protected. Production Seasons continue to use the regular Sync flow.
 
 The 1.9.2.8 import review includes a Sport selector per Team/class and standalone Level. Existing local Sports are preselected; otherwise a mapped Dash Sport is used. Individual choices beat bulk Sport, so Learn to Skate can contain both Hockey and Figure Skating. Exactly one bulk Sport can resolve unclassified rows during manual import. Automatic sync never uses a blanket Season Sport for unresolved classes: it leaves new offerings draft and records review warnings in the Activity Log. Existing class Sports and parent Level Sports remain protected unless explicitly changed.
 
@@ -178,6 +180,7 @@ Supported attributes:
 * category: one or more Program Category slugs
 * group: one or more Program Group IDs or slugs
 * level: one or more Level IDs or slugs
+* level_descriptions: all, unique or none. Default follows Display Settings. The master Level descriptions checkbox takes priority. Auto groups exact repeats for single-category learn-to-skate and homeschool catalogs.
 * season: current, upcoming, future, completed, all, a Season slug, a Season post ID, or a comma-separated combination; defaults to current,upcoming,completed
 * status: coming_soon, open, closed, all, or a comma-separated combination; defaults to coming_soon,open,closed
 * heading: optional heading above the catalog
@@ -227,7 +230,8 @@ For a compact day-by-day summary like the Learn to Skate Class Offerings blurb, 
 Offering-list attributes:
 
 * sport, format, category, group, and level: the same filters used by the full catalog
-* season: current, upcoming, current,upcoming, a Season slug, or a Season post ID; defaults to current
+* season: current, upcoming, current,upcoming, a Season slug, or a Season post ID; defaults to current,upcoming for single-category adaptive, homeschool and learn-to-skate summaries and current otherwise. An explicit season always takes priority.
+* hide_finished: yes by default. Use no to include finished programs matching the other filters.
 * status: coming_soon, open, closed, all, or a comma-separated combination; defaults to coming_soon,open
 * heading: optional custom heading; otherwise Current Class Offerings or Upcoming Class Offerings is generated automatically
 * show_season: auto, yes, or no; auto includes Season names when more than one Season matches
@@ -296,11 +300,31 @@ The maintained development roadmap is included in ROADMAP.md.
 
 * 1.8: shipped — a manual Season Discovery Inbox with New, Imported, and Changed indicators; direct Current and Upcoming listings; an All Seasons view; Sync shortcuts; and reversible Never Import exclusions.
 * 1.9.1: shipped — monitoring configuration by Season family and a bounded local Activity Log, with all scheduling and email still off.
-* 1.9.2: guarded scheduled discovery and refreshes, including registration-close signals and imported Current/Upcoming Season comparisons.
-* 1.9.3: deduplicated new-Season email links that open the protected admin review workflow.
+* 1.9.2: per-season daily updates.
+* 1.9.3: schedule and display consistency.
+* 1.9.4: opt-in discovery, draft import and email review. See AUTOMATIC-IMPORTS.md.
 * 2.0: opt-in automatic import for explicitly enabled Season families, followed by clear success or needs-review announcement emails.
 
 == Changelog ==
+
+= 1.9.5 =
+
+- Adds Sync missing and Select new for imported offerings, with draft creation and review for unresolved Sports.
+- Shows “Registration now open” rather than the historical opening date during an open registration window.
+
+= 1.9.4 =
+
+- Adds opt-in discovery for new Learn to Skate and Learn to Play seasons under Programming → Monitoring.
+- Adds Preview Automatic Imports, review-only specialty handling and draft-only import of eligible classes and levels.
+- Sends a consolidated review email with protected links, duplicate suppression and retries for rejected mail.
+- Keeps existing per-season synchronization and cleanup independent.
+
+= 1.9.3 =
+
+- Catalog and offerings share remaining-occurrence checks. Learn to Skate, Adaptive and Homeschool summaries default to current and upcoming seasons. Other summaries keep the current-season default.
+- Level descriptions shared by sibling levels appear once with their level names in Learn to Skate and Homeschool catalogs. Unique text stays inside each Level.
+- Import preview handles weekday arrays, checks team times against Events and flags ambiguous times. Existing schedules change only on sync.
+- Corrects dashboard wording about opt-in daily synchronization.
 
 = 1.9.2.10 =
 * Adds opt-in daily Program cleanup under Programming → Monitoring. Published Programs with a valid end date and a linked non-Production Season move to Draft after a configurable delay, defaulting to 30 days.

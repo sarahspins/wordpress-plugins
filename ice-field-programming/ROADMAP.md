@@ -1,5 +1,9 @@
 # Ice & Field Programming Roadmap
 
+## 1.9.5 — local test
+
+- Test direct Sync missing, draft and category behavior, existing-parent preservation, unresolved Sports and empty results on the host. Review the registration wording and Select new control.
+
 This roadmap keeps Dash discovery, notifications, and automatic changes in separate safety stages. Every stage remains local-first: Dash credentials stay in the shared Connector, exclusions are honored, imports are idempotent, and no remote record is deleted or changed.
 
 ## 1.8 — Season Discovery Inbox (Shipped in 1.8.0)

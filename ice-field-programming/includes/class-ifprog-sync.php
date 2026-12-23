@@ -24,12 +24,19 @@ class IFPROG_Sync {
         $presentation_updates = [],
         $companion_options = [],
         $classification = [],
-        $automatic = false
+        $automatic = false,
+        $create_only = false,
+        $missing_only = false
     ) {
         if (!$automatic && !current_user_can('manage_options')) {
             return new WP_Error('ifprog_sync_forbidden', 'You do not have permission to synchronize Programming records.');
         }
 
+        if ($create_only) {
+            $automatic = true;
+            $publish_imported = false;
+            $presentation_updates = [];
+        }
         $preview_rows = array_values((array) ($preview['rows'] ?? []));
         $season_only = (bool) $season_only;
         if ($season_only && $preview_rows) {
@@ -99,7 +106,8 @@ class IFPROG_Sync {
             $automatic ? false : $publish_imported,
             $presentation_updates['season_title'],
             $presentation_updates['season_description'],
-            $classification
+            $classification,
+            $create_only
         );
         if (is_wp_error($season_result)) return $season_result;
 
@@ -126,6 +134,19 @@ class IFPROG_Sync {
         ];
         $level_cache = [];
         foreach ($eligible_rows as $row) {
+            if ($missing_only && ($row['row_type'] ?? 'team') === 'level') {
+                $assigned_season_id = self::level_season_id($row, $season_result['post_id']);
+                $league_id = absint($row['league_id'] ?? 0);
+                if (($assigned_season_id && self::find_level($league_id, $assigned_season_id)) ||
+                    ($league_id === self::CURRENT_LEARN_TO_PLAY_LEAGUE_ID && self::find_level_in_any_season($league_id))) {
+                    $result['skipped']++;
+                    continue;
+                }
+            }
+            if ($missing_only && ($row['row_type'] ?? 'team') !== 'level' && self::find_program(absint($row['team_id'] ?? 0))) {
+                $result['skipped']++;
+                continue;
+            }
             $row_classification = self::row_classification($row, $row_sports, $classification, $automatic);
             $row_publish = $publish_imported && !empty($row_classification['ifprog_sport']);
             if ($automatic && empty($row_classification['ifprog_sport'])) {
@@ -147,7 +168,8 @@ class IFPROG_Sync {
                     $presentation_updates['level_titles'],
                     $presentation_updates['level_descriptions'],
                     $level_classification,
-                    $automatic
+                    $automatic,
+                    $create_only
                 );
                 if (is_wp_error($level_cache[$league_id])) {
                     $result['errors'][] = $level_cache[$league_id]->get_error_message();
@@ -160,6 +182,9 @@ class IFPROG_Sync {
                     $result['level_titles_updated'] += absint($level_cache[$league_id]['title_updated'] ?? 0);
                     $result['level_descriptions_updated'] += absint($level_cache[$league_id]['description_updated'] ?? 0);
                     $result['published'] += absint($level_cache[$league_id]['published'] ?? 0);
+                    if ($missing_only && $level_cache[$league_id]['action'] === 'created') {
+                        self::inherit_season_categories($level_cache[$league_id]['post_id'], $level_cache[$league_id]['season_id']);
+                    }
                 }
             }
             if (!$is_camp && is_wp_error($level_cache[$league_id])) {
@@ -179,20 +204,24 @@ class IFPROG_Sync {
                 $presentation_updates['program_descriptions'],
                 !$is_camp && !empty($level_cache[$league_id]['title_updated']),
                 $row_classification,
-                $automatic
+                $automatic,
+                $create_only || $missing_only
             );
             if (is_wp_error($program_result)) {
                 $result['errors'][] = $program_result->get_error_message();
                 continue;
             }
             $result[$program_result['action'] === 'created' ? 'created' : 'updated']++;
+            if ($missing_only && $program_result['action'] === 'created') {
+                self::inherit_season_categories($program_result['post_id'], $season_result['post_id']);
+            }
             $result['synced_program_ids'][] = absint($program_result['post_id']);
             $result['program_titles_updated'] += absint($program_result['title_updated'] ?? 0);
             $result['program_descriptions_updated'] += absint($program_result['description_updated'] ?? 0);
             $result['published'] += absint($program_result['published'] ?? 0);
         }
 
-        if (!$result['errors']) {
+        if (!$result['errors'] && !$missing_only) {
             IFPROG_Discovery::save_sync_snapshot($result['season_id'], $preview);
 
             /**
@@ -206,7 +235,7 @@ class IFPROG_Sync {
             $result['synced_level_ids'] = array_values(array_unique(array_filter($result['synced_level_ids'])));
             $result['synced_program_ids'] = array_values(array_unique(array_filter($result['synced_program_ids'])));
             delete_post_meta($result['season_id'], '_ifprog_production_projection_result');
-            do_action('ifprog_after_successful_sync', $result, $preview, (array) $companion_options);
+            if (!$create_only) do_action('ifprog_after_successful_sync', $result, $preview, (array) $companion_options);
             $projection = get_post_meta($result['season_id'], '_ifprog_production_projection_result', true);
             if (is_array($projection) && !empty($projection['completed_at'])) {
                 $result['production_projection'] = $projection;
@@ -249,12 +278,20 @@ class IFPROG_Sync {
         return false;
     }
 
+    private static function inherit_season_categories($post_id, $season_id) {
+        $ids = wp_get_object_terms($season_id, 'ifprog_category', ['fields' => 'ids']);
+        if (!is_wp_error($ids) && $ids) {
+            wp_set_object_terms($post_id, array_map('absint', $ids), 'ifprog_category', true);
+        }
+    }
+
     private static function sync_season(
         $preview,
         $publish_imported = false,
         $update_title = false,
         $update_description = false,
-        $classification = []
+        $classification = [],
+        $create_only = false
     ) {
         $dash_season_id = absint($preview['season_id'] ?? 0);
         $season = is_array($preview['season'] ?? null) ? $preview['season'] : [];
@@ -263,6 +300,7 @@ class IFPROG_Sync {
         }
 
         $post_id = self::find_season($dash_season_id);
+        if ($create_only && $post_id) return new WP_Error('existing_season', 'Season already exists.');
         $is_new = !$post_id;
 
         if ($is_new) {
@@ -278,6 +316,11 @@ class IFPROG_Sync {
                 return new WP_Error('ifprog_sync_season_create', 'Season could not be created: ' . $post_id->get_error_message());
             }
 
+            if ($create_only) {
+                update_post_meta($post_id, '_ifprog_automatic_sync_publish_new', '0');
+                update_post_meta($post_id, '_ifprog_automatic_sync', '0');
+                update_post_meta($post_id, '_ifprog_review_draft', '1');
+            }
             $status = self::season_lifecycle($season);
             update_post_meta($post_id, IFPROG_Status::SEASON_STATUS_KEY, $status);
             update_post_meta(
@@ -340,7 +383,8 @@ class IFPROG_Sync {
         $update_title = false,
         $update_description = false,
         $classification = [],
-        $automatic = false
+        $automatic = false,
+        $create_only = false
     ) {
         $league_id = absint($row['league_id'] ?? 0);
         $payload = is_array($row['source_payload'] ?? null) ? $row['source_payload'] : [];
@@ -350,6 +394,9 @@ class IFPROG_Sync {
         }
 
         $assigned_season_id = self::level_season_id($row, $season_post_id);
+        if ($create_only && ($assigned_season_id !== (int) $season_post_id || $league_id === self::CURRENT_LEARN_TO_PLAY_LEAGUE_ID)) {
+            return new WP_Error('route_review', 'Level routing requires review.');
+        }
         $has_route = $league_id === self::CURRENT_LEARN_TO_PLAY_LEAGUE_ID;
         if (!$assigned_season_id) {
             return new WP_Error(
@@ -358,6 +405,7 @@ class IFPROG_Sync {
             );
         }
         $post_id = self::find_level($league_id, $assigned_season_id);
+        if ($create_only && $post_id) return new WP_Error('existing_level', 'Level already exists.');
         if (!$post_id && $league_id === self::CURRENT_LEARN_TO_PLAY_LEAGUE_ID) {
             $post_id = self::find_level_in_any_season($league_id);
         }
@@ -433,12 +481,16 @@ class IFPROG_Sync {
         $update_program_description = false,
         $refresh_special_categories = false,
         $classification = [],
-        $automatic = false
+        $automatic = false,
+        $create_only = false
     ) {
         $team_id = absint($row['team_id'] ?? 0);
         if (!$team_id) return new WP_Error('ifprog_sync_invalid_team', 'A selected Team did not include a valid Dash ID.');
 
         $post_id = self::find_program($team_id);
+        if ($create_only && ($post_id || absint($row['league_id'] ?? 0) === self::CURRENT_LEARN_TO_PLAY_LEAGUE_ID)) {
+            return new WP_Error('team_review', 'Existing or routed Team requires review.');
+        }
         if (!$post_id && absint($row['league_id'] ?? 0) === self::CURRENT_LEARN_TO_PLAY_LEAGUE_ID) {
             $post_id = self::find_single_program_for_level($level_post_id);
         }
@@ -491,11 +543,12 @@ class IFPROG_Sync {
         }
         $payload = is_array($row['source_payload'] ?? null) ? $row['source_payload'] : [];
         IFPROG_Dash::store_program_source($post_id, $values, 'team', $team_id, $payload);
-        if ($is_new || $title_updated || $refresh_special_categories) {
+        if (!$create_only && ($is_new || $title_updated || $refresh_special_categories)) {
             IFPROG_Post_Types::assign_special_categories($post_id);
         }
         self::apply_classification($post_id, $classification);
 
+        if ($create_only && $is_new) IFPROG_Post_Types::assign_special_categories($post_id);
         $registration = is_array($payload['registration'] ?? null) ? $payload['registration'] : [];
         update_post_meta(
             $post_id,
@@ -748,7 +801,7 @@ class IFPROG_Sync {
         }
     }
 
-    private static function find_season($dash_season_id) {
+    public static function find_season($dash_season_id) {
         $ids = get_posts([
             'post_type' => 'ifprog_season',
             'post_status' => array_keys(get_post_stati()),
@@ -760,7 +813,7 @@ class IFPROG_Sync {
         return $ids ? absint($ids[0]) : 0;
     }
 
-    private static function find_program($team_id) {
+    public static function find_program($team_id) {
         $ids = get_posts([
             'post_type' => 'ifprog_program',
             'post_status' => array_keys(get_post_stati()),

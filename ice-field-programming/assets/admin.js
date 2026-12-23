@@ -47,9 +47,9 @@
         var form = button.closest('form');
         if (!form) return;
 
-        var selectAll = button.getAttribute('data-ifprog-select') === 'all';
+        var selection = button.getAttribute('data-ifprog-select');
         checkboxes(form).forEach(function (checkbox) {
-            checkbox.checked = selectAll;
+            checkbox.checked = selection === 'all' || (selection === 'new' && checkbox.getAttribute('data-ifprog-new') === '1');
         });
         updateCount(form);
     });
@@ -130,7 +130,7 @@
         var form = event.target;
         var button = event.submitter;
         if (!window.ifprogPreviewBatch || !button || button.name !== 'ifprog_preview_action') return;
-        if (['preview', 'check_season', 'import'].indexOf(button.value) === -1) return;
+        if (['preview', 'check_season', 'import', 'sync_missing'].indexOf(button.value) === -1) return;
         if (form.querySelector('input[name="ifprog_batched_preview"]')) return;
 
         var season = form.querySelector('input[name="ifprog_dash_season_id"]');

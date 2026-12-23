@@ -197,3 +197,5 @@ body.post-type-ifprog_level .column-ifprog_programs,body.post-type-ifprog_level 
   .ifprog-discovery-bulk{align-items:stretch;display:grid}
   .ifprog-sync-options__grid,.ifprog-classification-options__grid{grid-template-columns:1fr}
 }
+
+.ifprog-discovery-row:target {scroll-margin-top:60px; outline:2px solid #2271b1; outline-offset:-2px; background:#f0f6fc}

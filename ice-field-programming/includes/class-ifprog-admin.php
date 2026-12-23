@@ -67,6 +67,7 @@ class IFPROG_Admin {
             'show_season_descriptions' => 1,
             'show_group_descriptions' => 1,
             'show_level_descriptions' => 1,
+            'level_description_mode' => 'auto',
             'show_program_descriptions' => 1,
             'open_label' => 'Registration Open',
             'coming_soon_label' => 'Coming Soon',
@@ -160,6 +161,8 @@ class IFPROG_Admin {
             'class_heading_size' => self::bounded_int($input['class_heading_size'] ?? '', $defaults['class_heading_size'], 14, 24),
             'show_season_descriptions' => !empty($input['show_season_descriptions']) ? 1 : 0,
             'show_group_descriptions' => !empty($input['show_group_descriptions']) ? 1 : 0,
+            'level_description_mode' => in_array($input['level_description_mode'] ?? '', ['auto','all','unique','none'], true)
+                ? $input['level_description_mode'] : 'auto',
             'show_level_descriptions' => !empty($input['show_level_descriptions']) ? 1 : 0,
             'show_program_descriptions' => !empty($input['show_program_descriptions']) ? 1 : 0,
             'open_label' => sanitize_text_field($input['open_label'] ?? $defaults['open_label']),
@@ -418,7 +421,7 @@ class IFPROG_Admin {
                 <section class="ifprog-card">
                     <h2>Guarded Monitoring</h2>
                     <p><span class="ifprog-status <?php echo $monitoring['status'] === 'ready' ? 'ifprog-status--open' : 'ifprog-status--soon'; ?>"><?php echo $monitoring['status'] === 'ready' ? 'Configuration ready' : 'Paused'; ?></span></p>
-                    <p>Prepare global and per-family discovery rules and review the local history of manual discovery and sync activity. The 1.9.1 maintenance line schedules no background checks.</p>
+                    <p>Prepare global and per-family discovery rules and review the local history of manual discovery and sync activity. Daily sync applies only to imported Seasons with automatic updates enabled during open registration. New Seasons still require review.</p>
                     <a class="button button-primary" href="<?php echo esc_url(admin_url('admin.php?page=ifprog-monitoring')); ?>">Open Monitoring</a>
                     <a class="button" href="<?php echo esc_url(admin_url('admin.php?page=ifprog-audit')); ?>">View Activity Log</a>
                 </section>
@@ -508,7 +511,13 @@ class IFPROG_Admin {
                     <h2>Descriptions</h2>
                     <p><label><input type="checkbox" name="<?php echo esc_attr(self::OPTION); ?>[show_season_descriptions]" value="1" <?php checked($settings['show_season_descriptions'], 1); ?>> Show Season descriptions when a Season is expanded</label></p>
                     <p><label><input type="checkbox" name="<?php echo esc_attr(self::OPTION); ?>[show_group_descriptions]" value="1" <?php checked($settings['show_group_descriptions'], 1); ?>> Show Program Group descriptions when a Group is expanded</label></p>
-                    <p><label><input type="checkbox" name="<?php echo esc_attr(self::OPTION); ?>[show_level_descriptions]" value="1" <?php checked($settings['show_level_descriptions'], 1); ?>> Show Level descriptions when a Level is expanded</label></p>
+                    <p><label><input type="checkbox" name="<?php echo esc_attr(self::OPTION); ?>[show_level_descriptions]" value="1" <?php checked($settings['show_level_descriptions'], 1); ?>> Enable Level descriptions</label></p>
+                    <p><label>Level description display
+                        <select name="<?php echo esc_attr(self::OPTION); ?>[level_description_mode]">
+                            <?php foreach (['auto' => 'Group repeats for Learn to Skate and Homeschool only', 'all' => 'Show within every Level', 'unique' => 'Show shared descriptions once per group', 'none' => 'Hide Level descriptions'] as $value => $label): ?>
+                                <option value="<?php echo esc_attr($value); ?>" <?php selected($settings['level_description_mode'], $value); ?>><?php echo esc_html($label); ?></option>
+                            <?php endforeach; ?>
+                        </select></label></p>
                     <p><label><input type="checkbox" name="<?php echo esc_attr(self::OPTION); ?>[show_program_descriptions]" value="1" <?php checked($settings['show_program_descriptions'], 1); ?>> Show distinct class descriptions beneath class names</label></p>
                 </section>
                 <?php submit_button('Save Programming Settings'); ?>

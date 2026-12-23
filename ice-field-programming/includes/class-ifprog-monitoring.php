@@ -282,6 +282,9 @@ class IFPROG_Monitoring {
 
     public static function defaults() {
         return [
+            'auto_discover' => 0,
+            'draft_skate' => 1,
+            'draft_play' => 1,
             'status' => 'paused',
             'interval' => 'daily',
             'registration_close_signal' => 1,
@@ -367,7 +370,16 @@ class IFPROG_Monitoring {
         $notification_email = sanitize_email((string) ($input['notification_email'] ?? $defaults['notification_email']));
         if ($notification_email === '') $notification_email = $defaults['notification_email'];
 
+        $enabled = !empty($input['auto_discover']);
+        if ($enabled && (!is_email($notification_email) || empty($input['notification_email'])
+            || trim((string) $input['notification_email']) !== $notification_email)) {
+            $enabled = false;
+            add_settings_error(self::OPTION, 'invalid_recipient', 'Automatic discovery disabled. Enter a valid review email address.');
+        }
         return [
+            'auto_discover' => (int) $enabled,
+            'draft_skate' => (int) !empty($input['draft_skate']),
+            'draft_play' => (int) !empty($input['draft_play']),
             'status' => $status,
             'interval' => $interval,
             'registration_close_signal' => !empty($input['registration_close_signal']) ? 1 : 0,
@@ -386,6 +398,9 @@ class IFPROG_Monitoring {
         $old_value = is_array($old_value) ? $old_value : [];
         $changed = [];
         $labels = [
+            'auto_discover' => 'automatic discovery',
+            'draft_skate' => 'skating drafts',
+            'draft_play' => 'hockey drafts',
             'status' => 'global status',
             'interval' => 'check frequency',
             'registration_close_signal' => 'registration-close signal',
@@ -452,13 +467,13 @@ class IFPROG_Monitoring {
                 </div>
             </div>
 
-            <?php settings_errors(); ?>
+            <?php settings_errors(); IFPROG_Auto_Import::panel($settings); ?>
 
             <section class="ifprog-monitoring-state ifprog-monitoring-state--<?php echo esc_attr($settings['status']); ?>">
                 <span class="dashicons <?php echo $settings['status'] === 'ready' ? 'dashicons-yes-alt' : 'dashicons-controls-pause'; ?>"></span>
                 <div>
                     <h2><?php echo $settings['status'] === 'ready' ? 'Configuration ready' : 'Monitoring paused'; ?></h2>
-                    <p>General Season-family discovery monitoring remains controlled here. Daily synchronization is enabled separately on each imported Season and runs only while that Season's Dash registration window is open.</p>
+                    <p>New Season discovery requires Ready and Enable automatic discovery. Existing Season refreshes have their own daily schedule and opt-in.</p>
                 </div>
             </section>
 
@@ -467,6 +482,7 @@ class IFPROG_Monitoring {
 
                 <section class="ifprog-card">
                     <h2>Monitoring controls</h2>
+                    <?php IFPROG_Auto_Import::controls($settings); ?>
                     <table class="form-table" role="presentation">
                         <tr>
                             <th scope="row"><label for="ifprog-monitoring-status">Global status</label></th>
@@ -479,7 +495,7 @@ class IFPROG_Monitoring {
                             </td>
                         </tr>
                         <tr>
-                            <th scope="row"><label for="ifprog-monitoring-interval">Planned check frequency</label></th>
+                            <th scope="row"><label for="ifprog-monitoring-interval">Discovery frequency</label></th>
                             <td>
                                 <select id="ifprog-monitoring-interval" name="<?php echo esc_attr(self::OPTION); ?>[interval]">
                                     <option value="twice_daily" <?php selected($settings['interval'], 'twice_daily'); ?>>Twice daily</option>
@@ -489,7 +505,7 @@ class IFPROG_Monitoring {
                             </td>
                         </tr>
                         <tr>
-                            <th scope="row">Discovery signals</th>
+                            <th scope="row">Legacy signals (reserved)</th>
                             <td class="ifprog-monitoring-checks">
                                 <label><input type="checkbox" name="<?php echo esc_attr(self::OPTION); ?>[registration_close_signal]" value="1" <?php checked($settings['registration_close_signal'], 1); ?>> Look for a successor when a monitored Season reaches its registration closing date</label>
                                 <label><input type="checkbox" name="<?php echo esc_attr(self::OPTION); ?>[refresh_imported]" value="1" <?php checked($settings['refresh_imported'], 1); ?>> Compare imported Current and Upcoming Seasons for class changes</label>
@@ -499,7 +515,7 @@ class IFPROG_Monitoring {
                             <th scope="row"><label for="ifprog-monitoring-email">Notification email</label></th>
                             <td>
                                 <input id="ifprog-monitoring-email" class="regular-text" type="email" name="<?php echo esc_attr(self::OPTION); ?>[notification_email]" value="<?php echo esc_attr($settings['notification_email']); ?>">
-                                <p class="description">Saved for future discovery notifications. Daily Season synchronization does not currently send email.</p>
+                                <p class="description">One digest for new drafts and review items. Failed submissions retry on the next scheduled check. Existing Season refreshes remain separate.</p>
                             </td>
                         </tr>
                         <tr>
@@ -519,7 +535,7 @@ class IFPROG_Monitoring {
 
                 <section class="ifprog-card">
                     <h2>Season families</h2>
-                    <p>Use the words that reliably appear in each Dash Season name. Commas separate alternatives. A paused family remains visible here but will be skipped by future scheduled checks.</p>
+                    <p>These names label the activity log. Program IDs and the automatic discovery controls above determine draft eligibility independently of these labels.</p>
                     <div class="ifprog-table-scroll">
                         <table class="widefat striped ifprog-family-table">
                             <thead><tr><th>Monitor</th><th>Family name</th><th>Season name contains</th></tr></thead>

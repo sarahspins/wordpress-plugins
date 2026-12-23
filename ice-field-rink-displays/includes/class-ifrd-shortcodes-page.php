@@ -68,6 +68,9 @@ class IFRD_Shortcodes_Page {
                     <p>The public daily/weekly schedule with date, rink, session-type, and Day/Week controls. Both views use time-scaled event blocks, with Gold and Silver aligned to the same clock.</p>
                     <?php echo $this->shortcode_example('[rink_schedule_calendar]'); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped ?>
                     <?php echo $this->shortcode_example('[rink_schedule_calendar view="day" title="Today’s Schedule" subtitle="Choose a rink or session type."]'); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped ?>
+                    <h3>Compact homepage schedule</h3>
+                    <p>A five-hour Gold/Silver timeline showing active and upcoming events in the display timezone. The window starts with the earliest active session, or the current time when none is active. Ended events are hidden and the display updates automatically. Use <code>schedule_url</code> to link to the full calendar.</p>
+                    <?php echo $this->shortcode_example('[rink_schedule_calendar layout="homepage" title="Today on the Ice" schedule_url="/new-schedule/"]'); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped ?>
                     <h3>Attributes</h3>
                     <table>
                         <thead><tr><th>Attribute</th><th>Values</th><th>Default</th><th>Purpose</th></tr></thead>

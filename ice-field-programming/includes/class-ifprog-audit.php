@@ -69,6 +69,8 @@ class IFPROG_Audit {
 
     public static function event_labels() {
         return [
+            'auto_discovery' => 'Automatic discovery',
+            'review_digest' => 'Review email',
             'foundation_ready' => 'Foundation installed',
             'monitoring_settings_updated' => 'Settings updated',
             'discovery_refreshed' => 'Discovery refreshed',

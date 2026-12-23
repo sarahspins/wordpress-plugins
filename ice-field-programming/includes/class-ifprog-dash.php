@@ -324,7 +324,7 @@ class IFPROG_Dash {
                     <li><strong>2.0 opt-in automatic import:</strong> import only explicitly enabled Season families after validation and send a clear completion or needs-review announcement.</li>
                 </ol>
                 <p><a class="button button-primary" href="<?php echo esc_url(admin_url('admin.php?page=ifprog-preview')); ?>">Open Season Discovery &amp; Sync</a></p>
-                <p class="description">The Season list loads read-only cached data when its admin screen opens. Force-fresh discovery and synchronization still run only when an administrator explicitly requests them. The 1.9.1 maintenance line stores monitoring preferences and activity history, but schedules no API refresh.</p>
+                <p class="description">The Season list loads read-only cached data when its admin screen opens. Administrators can refresh discovery manually. Daily sync checks opted-in imported Seasons during open registration.</p>
             </section>
         </div>
         <?php

@@ -66,17 +66,40 @@
             config = {};
         }
 
+        function facilityNow() {
+            var now = new Date();
+            try {
+                var parts = new Intl.DateTimeFormat('en-US', { timeZone: config.timezone || 'America/Chicago', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(now);
+                var values = {};
+                parts.forEach(function (part) { values[part.type] = part.value; });
+                return { date: values.year + '-' + values.month + '-' + values.day, minutes: Number(values.hour) * 60 + Number(values.minute) };
+            } catch (error) {
+                var match = String(config.timezone || '').match(/^([+-])(\d\d):(\d\d)$/);
+                if (match) {
+                    var offset = (Number(match[2]) * 60 + Number(match[3])) * (match[1] === '-' ? -1 : 1);
+                    var local = new Date(now.getTime() + offset * 60000);
+                    return { date: local.toISOString().slice(0, 10), minutes: local.getUTCHours() * 60 + local.getUTCMinutes() };
+                }
+                return { date: dateValue(now), minutes: now.getHours() * 60 + now.getMinutes() };
+            }
+        }
+
         var state = {
             view: config.initialView === 'day' ? 'day' : 'week',
-            date: config.initialDate || dateValue(new Date()),
+            date: config.homepage ? facilityNow().date : (config.initialDate || dateValue(new Date())),
             rink: 'all',
             sessionType: 'all',
             data: null,
             weekCache: new Map(),
-            hasRendered: false
+            hasRendered: false,
+            previewDay: null,
+            tomorrowLoading: '',
+            tomorrowError: ''
         };
 
         var content = root.querySelector('[data-calendar-content]');
+        var homepageTitle = root.querySelector('[data-homepage-title]');
+        var todayTitle = homepageTitle ? homepageTitle.textContent : '';
         var status = root.querySelector('[data-calendar-status]');
         var dateInput = root.querySelector('[data-calendar-date]');
         var rinkSelect = root.querySelector('[data-calendar-rink]');
@@ -338,14 +361,15 @@
         }
 
         function renderDay() {
-            var day = selectedDay();
+            var day = state.previewDay || selectedDay();
+            var tomorrowMessage = state.previewDay ? '<div class="ifrd-calendar-empty">No additional events today.</div>' : '';
             if (!day) {
                 content.innerHTML = '<div class="ifrd-calendar-empty">No schedule data is available for this date.</div>';
                 return;
             }
 
             if (day.closureLabel) {
-                content.innerHTML = '<p class="ifrd-calendar-day-summary">Facility schedule for ' + escapeHtml(prettyDate(day.date)) + '.</p>' +
+                content.innerHTML = tomorrowMessage + '<p class="ifrd-calendar-day-summary">Facility schedule for ' + escapeHtml(prettyDate(day.date)) + '.</p>' +
                     '<div class="ifrd-calendar-day-closure"><strong>' + escapeHtml(day.closureLabel) + '</strong><span>No events can be scheduled on this blackout date.</span></div>';
                 return;
             }
@@ -359,6 +383,23 @@
                 lanes.push({ key: 'silver', title: config.silverTitle || 'Silver Rink', events: filterBySession(day.silver) });
             }
 
+            var compactRange = null;
+            if (config.homepage) {
+                var nowMinutes = state.previewDay ? 0 : facilityNow().minutes;
+                var allEvents = notices.concat.apply(notices, lanes.map(function (lane) { return lane.events; }));
+                var activeStarts = allEvents.filter(function (event) {
+                    return Number(event.startMinutes) <= nowMinutes && Number(event.endMinutes) > nowMinutes;
+                }).map(function (event) { return Number(event.startMinutes); });
+                var tomorrowStarts = state.previewDay ? allEvents.map(function (event) { return Number(event.startMinutes); }).filter(Number.isFinite) : [];
+                var startMinute = tomorrowStarts.length ? Math.min.apply(Math, tomorrowStarts) : (activeStarts.length ? Math.min.apply(Math, activeStarts) : nowMinutes);
+                compactRange = { startMinute: startMinute, endMinute: Math.min(1440, startMinute + 300) };
+                function inWindow(event) {
+                    return Number(event.endMinutes) > nowMinutes && Number(event.startMinutes) < compactRange.endMinute;
+                }
+                notices = notices.filter(inWindow);
+                lanes.forEach(function (lane) { lane.events = lane.events.filter(inWindow); });
+            }
+
             var visibleEvents = [];
             lanes.forEach(function (lane) {
                 visibleEvents = visibleEvents.concat(lane.events);
@@ -366,12 +407,12 @@
             visibleEvents = visibleEvents.concat(notices);
             var visibleCount = visibleEvents.length;
 
-            var summary = '<p class="ifrd-calendar-day-summary">' +
+            var summary = config.homepage ? tomorrowMessage : '<p class="ifrd-calendar-day-summary">' +
                 escapeHtml(visibleCount) + ' schedule ' + (visibleCount === 1 ? 'item' : 'items') + ' for ' + escapeHtml(prettyDate(day.date)) + '.</p>';
 
             if (!visibleCount) {
                 summary += '<div class="ifrd-calendar-empty">' +
-                    (config.lockedSession ? 'No Public Skating sessions scheduled.' : 'No events scheduled.') + '</div>';
+                    (config.homepage ? (state.previewDay ? 'No events are scheduled tomorrow.' : 'No events are scheduled in the next five hours.') : (config.lockedSession ? 'No Public Skating sessions scheduled.' : 'No events scheduled.')) + '</div>';
                 if (!config.lockedSession) {
                     content.innerHTML = summary;
                     return;
@@ -387,10 +428,14 @@
                 return;
             }
 
-            var range = rangeForEvents(visibleEvents);
-            var bodyHeight = (range.endHour - range.startHour) * 72;
-            var minimumWidth = lanes.length > 1 ? 650 : 390;
-            var html = summary + noticeHtml + '<div class="ifrd-calendar-day-timeline-scroll"><div class="ifrd-calendar-day-timeline-grid" style="grid-template-columns:70px repeat(' + lanes.length + ',minmax(280px,1fr));min-width:' + minimumWidth + 'px">';
+            var range = compactRange || rangeForEvents(visibleEvents);
+            var pixelsPerHour = config.homepage ? 48 : 72;
+            var rangeStart = config.homepage ? range.startMinute : range.startHour * 60;
+            var rangeEnd = config.homepage ? range.endMinute : range.endHour * 60;
+            var bodyHeight = (rangeEnd - rangeStart) * pixelsPerHour / 60;
+            var minimumWidth = config.homepage ? 430 : (lanes.length > 1 ? 650 : 390);
+            var laneWidth = config.homepage ? 180 : 280;
+            var html = summary + noticeHtml + '<div class="ifrd-calendar-day-timeline-scroll"><div class="ifrd-calendar-day-timeline-grid" style="--ifrd-hour-offset:-' + ((rangeStart % 60) * pixelsPerHour / 60) + 'px;grid-template-columns:70px repeat(' + lanes.length + ',minmax(' + laneWidth + 'px,1fr));min-width:' + minimumWidth + 'px">';
 
             html += '<div class="ifrd-calendar-time-head">Time</div>';
             lanes.forEach(function (lane) {
@@ -398,14 +443,14 @@
             });
 
             html += '<div class="ifrd-calendar-time-body" style="height:' + bodyHeight + 'px">';
-            for (var hour = range.startHour; hour <= range.endHour; hour++) {
-                html += '<span class="ifrd-calendar-time-label" style="top:' + ((hour - range.startHour) * 72) + 'px">' + escapeHtml(hourLabel(hour)) + '</span>';
+            for (var hour = Math.ceil(rangeStart / 60); hour * 60 < rangeEnd; hour++) {
+                html += '<span class="ifrd-calendar-time-label" style="top:' + ((hour * 60 - rangeStart) * pixelsPerHour / 60) + 'px">' + escapeHtml(hourLabel(hour)) + '</span>';
             }
             html += '</div>';
 
             lanes.forEach(function (lane) {
                 html += '<div class="ifrd-calendar-day-body ifrd-calendar-day-timeline-body show-' + escapeHtml(lane.key) + (day.isToday ? ' is-today' : '') + '" style="height:' + bodyHeight + 'px">';
-                html += lane.events.map(function (event) { return weekEvent(event, range, true); }).join('');
+                html += lane.events.map(function (event) { return weekEvent(event, range, true, config.homepage); }).join('');
                 html += '</div>';
             });
 
@@ -437,12 +482,14 @@
             return display + ':00 ' + suffix;
         }
 
-        function weekEvent(event, range, singleLane) {
-            var pixelsPerMinute = 72 / 60;
-            var visibleStart = Math.max(Number(event.startMinutes), range.startHour * 60);
-            var top = Math.max(0, (visibleStart - (range.startHour * 60)) * pixelsPerMinute);
-            var naturalHeight = (Number(event.endMinutes) - visibleStart) * pixelsPerMinute;
-            var height = Math.max(29, naturalHeight - 3);
+        function weekEvent(event, range, singleLane, compact) {
+            var pixelsPerMinute = (compact ? 48 : 72) / 60;
+            var start = compact ? range.startMinute : range.startHour * 60;
+            var end = compact ? range.endMinute : range.endHour * 60;
+            var visibleStart = Math.max(Number(event.startMinutes), start);
+            var top = Math.max(0, (visibleStart - start) * pixelsPerMinute);
+            var naturalHeight = (Math.min(Number(event.endMinutes), end) - visibleStart) * pixelsPerMinute;
+            var height = compact ? Math.max(1, naturalHeight - 2) : Math.max(29, naturalHeight - 3);
             var facilityNotice = Boolean(event.facilityNotice);
             var left = singleLane || facilityNotice ? 2 : (event.rinkKey === 'gold' ? 2 : 51);
             var width = singleLane || facilityNotice ? 96 : 47;
@@ -468,6 +515,7 @@
 
             return '<' + tag + ' class="' + classes + '" style="' + style + '" title="' + escapeHtml(title) + '"' + attributes + '>' +
                 '<span class="ifrd-calendar-week-event-title">' + escapeHtml(event.title) + '</span>' +
+                (compact ? '<span class="ifrd-calendar-homepage-event-time">' + escapeHtml(event.startLabel) + ' – ' + escapeHtml(event.endLabel) + '</span>' : '') +
                 (links.length ? '<span class="ifrd-calendar-register-icon" aria-hidden="true">↗</span>' : '') +
                 '</' + tag + '>';
         }
@@ -519,6 +567,44 @@
         function render() {
             updateControls();
             if (!state.data) return;
+            state.previewDay = null;
+            if (config.homepage) {
+                var today = facilityNow();
+                var currentDay = selectedDay();
+                var events = currentDay ? (currentDay.notices || []).concat(currentDay.gold || [], currentDay.silver || []) : [];
+                var hasRemaining = events.some(function (event) { return Number(event.endMinutes) > today.minutes; });
+                if (currentDay && !state.data.warning && !hasRemaining) {
+                    var tomorrow = addDays(today.date, 1);
+                    var nextData = state.weekCache.get(mondayFor(tomorrow));
+                    var nextDay = nextData && !nextData.warning && Array.isArray(nextData.days) && nextData.days.find(function (day) { return day.date === tomorrow; });
+                    if (nextDay) {
+                        state.previewDay = nextDay;
+                    } else if (state.tomorrowError === tomorrow) {
+                        if (homepageTitle) homepageTitle.textContent = todayTitle;
+                        content.innerHTML = '<div class="ifrd-calendar-empty">No additional events today. Tomorrow’s schedule is unavailable.</div>';
+                        return;
+                    } else {
+                        if (homepageTitle) homepageTitle.textContent = todayTitle;
+                        content.innerHTML = '<div class="ifrd-calendar-empty">No additional events today. Loading tomorrow’s schedule…</div>';
+                        if (state.tomorrowLoading !== tomorrow) {
+                            state.tomorrowLoading = tomorrow;
+                            fetchWeek(tomorrow, false).then(function (data) {
+                                state.tomorrowLoading = '';
+                                state.tomorrowError = data && !data.warning && Array.isArray(data.days) && data.days.some(function (day) { return day.date === tomorrow; }) ? '' : tomorrow;
+                                if (state.date === facilityNow().date) render();
+                            }).catch(function () {
+                                state.tomorrowLoading = '';
+                                state.tomorrowError = tomorrow;
+                                if (state.date === facilityNow().date) render();
+                            });
+                        }
+                        return;
+                    }
+                }
+                if (homepageTitle) homepageTitle.textContent = state.previewDay ? 'TOMORROW ON THE ICE' : todayTitle;
+            }
+            var homepageDate = root.querySelector('[data-homepage-date]');
+            if (homepageDate) homepageDate.textContent = prettyDate(state.previewDay ? state.previewDay.date : state.date);
             if (state.view === 'day') renderDay();
             else renderWeek();
             state.hasRendered = true;
@@ -590,6 +676,7 @@
 
             try {
                 state.data = await fetchWeek(date, bypassMemory);
+                if (config.homepage) state.tomorrowError = '';
                 updateSessionOptions();
                 status.textContent = statusMessage(state.data);
                 status.classList.toggle('is-warning', Boolean(state.data.warning));
@@ -745,8 +832,15 @@
         updateControls();
         load(state.date, false);
         window.setInterval(function () {
-            load(state.date, true);
+            load(config.homepage ? facilityNow().date : state.date, true);
         }, Number(config.refreshMs) || 300000);
+        if (config.homepage) {
+            window.setInterval(function () {
+                var today = facilityNow().date;
+                if (today !== state.date) load(today, false);
+                else render();
+            }, 60000);
+        }
     }
 
     function boot() {

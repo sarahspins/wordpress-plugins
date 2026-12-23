@@ -1,5 +1,11 @@
 # Project Handoff
 
+## Release 1.4.1 preparation
+
+- Sarah requested a WordPress-only 1.4.1 release containing Programming 1.9.5 and Rink Displays 2.8.36. Programming is based on Sarah's recovered 1.9.4 archive, including 1.9.3–1.9.4 features missing from the prior GitHub main. It adds the direct draft-first Sync missing action, Select new, and registration wording. Rink Displays adds the compact homepage schedule and its next-day preview.
+- The 1.9.5 and 2.8.36 release packages were compared file-for-file against the provided test builds. PHP 8.5 syntax and available PHP regression tests, homepage JavaScript tests, release ZIP integrity, and manifest checks passed. The separate Pi controller and updater changes are not included in this WordPress release.
+- GitHub release publication and host testing of Programming's direct sync still need confirmation. Do not assume the 1.9.2.11 test ZIP is safe: it predates the recovered 1.9.4 installation.
+
 Last updated: December 7, 2026
 
 ## Active security incident — main website

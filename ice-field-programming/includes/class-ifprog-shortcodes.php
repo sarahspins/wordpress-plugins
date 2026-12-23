@@ -19,7 +19,9 @@ class IFPROG_Shortcodes {
             'category' => '',
             'group' => '',
             'level' => '',
-            'season' => 'current',
+            'season' => in_array($atts['category'] ?? '', ['adaptive','homeschool','learn-to-skate'], true)
+                ? 'current,upcoming' : 'current',
+            'hide_finished' => 'yes',
             'status' => 'coming_soon,open',
             'heading' => '',
             'show_season' => 'auto',
@@ -57,6 +59,8 @@ class IFPROG_Shortcodes {
         $allowed_states = self::states($atts['status']);
         $level_filters = self::level_filters($atts['level']);
         $group_filters = self::level_filters($atts['group']);
+        $hide_finished = self::truthy($atts['hide_finished']);
+        $catalog_now = current_datetime()->getTimestamp();
         $include_show = self::truthy($atts['include_show']);
         $programs = array_values(array_filter(get_posts($query_args), function($program) use (
             $season_ids,
@@ -65,7 +69,9 @@ class IFPROG_Shortcodes {
             $group_filters,
             $category_filters,
             $format_filters,
-            $include_show
+            $include_show,
+            $hide_finished,
+            $catalog_now
         ) {
             $season_id = absint(IFPROG_Fields::get($program->ID, 'season_id'));
             if ($season_ids !== null && !in_array($season_id, $season_ids, true)) return false;
@@ -74,7 +80,7 @@ class IFPROG_Shortcodes {
             if (!self::program_matches_category($program->ID, $category_filters)) return false;
             if (!self::program_matches_level($program->ID, $level_filters)) return false;
             if (!self::program_matches_group($program->ID, $group_filters)) return false;
-            return in_array(IFPROG_Status::program_state($program->ID), $allowed_states, true);
+            return self::available_program($program, $allowed_states, $hide_finished, $catalog_now);
         }));
 
         $sessions = self::session_groups($programs);
@@ -157,6 +163,7 @@ class IFPROG_Shortcodes {
             'season' => 'current,upcoming,completed',
             'status' => 'coming_soon,open,closed',
             'heading' => '',
+            'level_descriptions' => '',
             'group_levels' => 'yes',
             'group_program_groups' => 'yes',
             'open_sessions' => 'no',
@@ -218,8 +225,7 @@ class IFPROG_Shortcodes {
             if (!self::program_matches_category($program->ID, $category_filters)) return false;
             if (!self::program_matches_level($program->ID, $level_filters)) return false;
             if (!self::program_matches_group($program->ID, $group_filters)) return false;
-            if ($hide_finished && !self::program_has_remaining_occurrence($program, $catalog_now)) return false;
-            return in_array(IFPROG_Status::program_state($program->ID), $allowed_states, true);
+            return self::available_program($program, $allowed_states, $hide_finished, $catalog_now);
         }));
         $standalone_levels = self::standalone_levels(
             $season_ids,
@@ -379,7 +385,7 @@ class IFPROG_Shortcodes {
                                             ): ?>
                                                 <span class="ifprog-session__registration">
                                                     <?php if ($session['registration_open']): ?>
-                                                        <span>Registration <?php echo $session['registration_opened'] ? 'opened on' : 'opens'; ?> <?php echo esc_html($session['registration_open']); ?></span>
+                                                        <span><?php if ($session['registration_opened']): ?>Registration now open<?php else: ?>Registration opens <?php echo esc_html($session['registration_open']); ?><?php endif; ?></span>
                                                     <?php endif; ?>
                                                     <?php if ($session['registration_open'] && $session['registration_close']): ?>
                                                         <span class="ifprog-session__separator" aria-hidden="true">•</span>
@@ -458,7 +464,39 @@ class IFPROG_Shortcodes {
         return ob_get_clean();
     }
 
+    // Only move identical markup. Even small differences in links or prerequisites matter.
+    private static function shared_copy(&$groups, $atts, $settings) {
+        if (empty($settings['show_level_descriptions'])) return [];
+        $mode = $atts['level_descriptions'] ?? '';
+        if (!in_array($mode, ['all','unique','none'], true)) $mode = $settings['level_description_mode'] ?? 'auto';
+        if ($mode === 'auto') {
+            $mode = in_array($atts['category'] ?? '', ['learn-to-skate','homeschool'], true) ? 'unique' : 'all';
+        }
+        $copies = [];
+        foreach ($groups as $i => $level) {
+            if (!empty($level['direct']) || empty($level['description'])) continue;
+            if ($mode === 'none') $groups[$i]['description'] = '';
+            if ($mode === 'unique') $copies[trim($level['description'])][] = $i;
+        }
+        $shared = [];
+        foreach ($copies as $description => $indices) {
+            if (count($indices) < 2) continue;
+            $titles = [];
+            foreach ($indices as $i) {
+                $titles[] = $groups[$i]['title'];
+                $groups[$i]['description'] = '';
+            }
+            $shared[] = ['titles' => array_unique($titles), 'description' => (string) $description];
+        }
+        return $shared;
+    }
+
     private static function levels($groups, $atts, $settings) {
+        foreach (self::shared_copy($groups, $atts, $settings) as $copy) {
+            echo '<div class="ifprog-level__description ifprog-shared-description"><strong>'
+                . esc_html(implode(', ', $copy['titles'])) . '</strong>'
+                . wp_kses_post(wpautop($copy['description'])) . '</div>';
+        }
         ?>
         <div class="ifprog-levels">
             <?php foreach ($groups as $group):
@@ -1387,6 +1425,11 @@ class IFPROG_Shortcodes {
             'title' => (string) $program->post_title,
             'id' => absint($program->ID),
         ];
+    }
+
+    private static function available_program($program, $states, $hide_finished, $now) {
+        if ($hide_finished && !self::program_has_remaining_occurrence($program, $now)) return false;
+        return in_array(IFPROG_Status::program_state($program->ID), $states, true);
     }
 
     private static function program_has_remaining_occurrence($program, $now) {

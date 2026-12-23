@@ -1,4 +1,12 @@
-Ice & Field Rink Displays v2.8.32
+Ice & Field Rink Displays v2.8.36
+
+Version 2.8.36 updates the homepage schedule after the last event of the day: it says “No additional events today,” changes the heading to “TOMORROW ON THE ICE,” and previews the first five hours of tomorrow's events. If tomorrow is empty, closed, or unavailable, the card says so; it returns to today automatically at midnight in the facility timezone.
+
+Version 2.8.35 gives the compact homepage schedule a white card and places its event count and update status below the timeline. Other calendar layouts retain their existing background and status position.
+
+Version 2.8.34 prevents adjacent short events from overlapping in the compact homepage timeline by respecting their scaled duration.
+
+Version 2.8.33 adds an optional homepage layout: `[rink_schedule_calendar layout="homepage" title="Today on the Ice" schedule_url="/new-schedule/"]`. It shows a five-hour Gold/Silver timeline in the configured display timezone, using the existing event colors and registration links. The window begins at the earliest currently active session's start, or the current time if no session is active. Ended sessions disappear, open pages update every minute, and the day rolls over automatically. The end of the window is capped at midnight. The full calendar is unchanged.
 
 Version 2.8.32 keeps the Public Skating-only calendar timeline visible through at least 11 PM in Day and Week views, including dates with no Public Skating sessions.
 

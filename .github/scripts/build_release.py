@@ -27,8 +27,11 @@ def archive_component(slug, version):
     base = ROOT / slug
     with zipfile.ZipFile(destination, "w", zipfile.ZIP_DEFLATED) as archive:
         for path in sorted(base.rglob("*")):
-            if path.is_file() and path.name != ".DS_Store":
-                archive.write(path, Path(slug) / path.relative_to(base))
+            relative = path.relative_to(base)
+            if any(part in {".DS_Store", "__pycache__", ".pytest_cache", "node_modules", "tests"} or part.startswith("._") for part in relative.parts):
+                continue
+            if path.is_file():
+                archive.write(path, Path(slug) / relative)
     return destination.name
 
 

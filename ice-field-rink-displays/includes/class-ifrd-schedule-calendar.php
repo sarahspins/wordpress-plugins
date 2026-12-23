@@ -113,9 +113,12 @@ class IFRD_Schedule_Calendar {
             'session_type' => '',
             'title' => $o['display_title'] ?? 'Rink Schedule',
             'subtitle' => 'Browse Gold and Silver rink events by day or week.',
+            'layout' => 'calendar',
+            'schedule_url' => '',
         ), $atts, 'rink_schedule_calendar');
 
-        $view = in_array($atts['view'], array('day', 'week'), true) ? $atts['view'] : 'week';
+        $compact = $atts['layout'] === 'homepage';
+        $view = $compact ? 'day' : (in_array($atts['view'], array('day', 'week'), true) ? $atts['view'] : 'week');
         $locked_session = $atts['session_type'] === 'public-skating' ? 'Public Skating' : '';
         $show_session_selector = $locked_session === '' && !empty($o['calendar_session_selector']);
         $today = new DateTimeImmutable('now', $this->timezone());
@@ -134,6 +137,8 @@ class IFRD_Schedule_Calendar {
             'canRefresh' => current_user_can('edit_pages'),
             'initialDate' => $today->format('Y-m-d'),
             'initialView' => $view,
+            'homepage' => $compact,
+            'timezone' => $this->timezone()->getName(),
             'lockedSession' => $locked_session,
             'refreshMs' => max(60, absint($o['refresh_seconds'] ?? 300)) * 1000,
             'goldTitle' => $o['gold_title'] ?? 'Gold Rink',
@@ -143,12 +148,20 @@ class IFRD_Schedule_Calendar {
 
         ob_start();
         ?>
-        <div id="<?php echo esc_attr($id); ?>" class="ifrd-calendar" data-ifrd-calendar data-config="<?php echo esc_attr(wp_json_encode($config)); ?>">
+        <div id="<?php echo esc_attr($id); ?>" class="ifrd-calendar<?php echo $compact ? ' ifrd-calendar-homepage' : ''; ?>" data-ifrd-calendar data-config="<?php echo esc_attr(wp_json_encode($config)); ?>">
             <header class="ifrd-calendar-heading">
                 <div>
-                    <h1><?php echo esc_html($atts['title']); ?></h1>
-                    <p><?php echo esc_html($atts['subtitle']); ?></p>
+                    <?php if ($compact): ?>
+                        <h2 data-homepage-title><?php echo esc_html($atts['title']); ?></h2>
+                        <p data-homepage-date></p>
+                    <?php else: ?>
+                        <h1><?php echo esc_html($atts['title']); ?></h1>
+                        <p><?php echo esc_html($atts['subtitle']); ?></p>
+                    <?php endif; ?>
                 </div>
+                <?php if ($compact && $atts['schedule_url'] !== ''): ?>
+                    <a class="ifrd-calendar-homepage-link" href="<?php echo esc_url($atts['schedule_url']); ?>">View full schedule &rarr;</a>
+                <?php endif; ?>
                 <div class="ifrd-calendar-view-switch" role="group" aria-label="Schedule view">
                     <button type="button" data-view="day">Day</button>
                     <button type="button" data-view="week">Week</button>
@@ -188,10 +201,15 @@ class IFRD_Schedule_Calendar {
                 <button type="button" data-week-next aria-label="Next week">&rsaquo;</button>
             </div>
 
-            <div class="ifrd-calendar-status" data-calendar-status aria-live="polite">Loading schedule…</div>
+            <?php if (!$compact): ?>
+                <div class="ifrd-calendar-status" data-calendar-status aria-live="polite">Loading schedule…</div>
+            <?php endif; ?>
             <div class="ifrd-calendar-content" data-calendar-content aria-live="polite">
                 <div class="ifrd-calendar-loading">Loading schedule…</div>
             </div>
+            <?php if ($compact): ?>
+                <div class="ifrd-calendar-status" data-calendar-status aria-live="polite">Loading schedule…</div>
+            <?php endif; ?>
             <?php if (is_array($initial_payload)): ?>
                 <script type="application/json" data-calendar-initial><?php
                     echo wp_json_encode($initial_payload, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);

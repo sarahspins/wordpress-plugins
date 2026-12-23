@@ -330,6 +330,24 @@ button.ifrd-calendar-day-event {
 }
 
 /* Daily time grid */
+.ifrd-calendar-homepage { --ifrdc-bg: #fff; }
+.ifrd-calendar-homepage .ifrd-calendar-view-switch,
+.ifrd-calendar-homepage .ifrd-calendar-controls,
+.ifrd-calendar-homepage .ifrd-calendar-week-nav { display: none !important; }
+.ifrd-calendar-homepage .ifrd-calendar-heading h2 { margin: 0; color: var(--ifrdc-navy); font-size: 1.5rem; }
+.ifrd-calendar-homepage .ifrd-calendar-homepage-link { color: #b95313; font-weight: 800; text-decoration: none; }
+.ifrd-calendar-homepage .ifrd-calendar-time-head,
+.ifrd-calendar-homepage .ifrd-calendar-day-rink-head { min-height: 44px; }
+.ifrd-calendar-homepage .ifrd-calendar-time-body,
+.ifrd-calendar-homepage .ifrd-calendar-day-body { background-size: auto 48px, auto; background-position: 0 var(--ifrd-hour-offset), 0 0; }
+.ifrd-calendar-homepage .ifrd-calendar-time-body { background-image: repeating-linear-gradient(to bottom, #e1e6ef 0, #e1e6ef 1px, transparent 1px, transparent 48px); }
+.ifrd-calendar-homepage .ifrd-calendar-day-body.show-gold { background-image: repeating-linear-gradient(to bottom, #dce2eb 0, #dce2eb 1px, transparent 1px, transparent 48px), linear-gradient(rgba(246, 200, 95, .2), rgba(246, 200, 95, .2)); }
+.ifrd-calendar-homepage .ifrd-calendar-day-body.show-silver { background-image: repeating-linear-gradient(to bottom, #dce2eb 0, #dce2eb 1px, transparent 1px, transparent 48px), linear-gradient(rgba(174, 187, 208, .24), rgba(174, 187, 208, .24)); }
+.ifrd-calendar-homepage .ifrd-calendar-day-body.is-today { box-shadow: none; }
+.ifrd-calendar-homepage .ifrd-calendar-homepage-event-time { display: block; font-size: .65rem; line-height: 1.15; margin-top: 2px; }
+.ifrd-calendar-homepage .ifrd-calendar-week-event { min-height: 0; }
+.ifrd-calendar-homepage .ifrd-calendar-day-closure { min-height: 100px; }
+
 .ifrd-calendar-day-timeline-scroll {
     overflow-x: auto;
     border: 1px solid var(--ifrdc-border);

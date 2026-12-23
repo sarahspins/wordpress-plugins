@@ -1,5 +1,24 @@
 # Ice & Field Programming Changelog
 
+## 1.9.5
+
+- Adds Sync missing for imported non-Production Seasons, creating eligible missing offerings as drafts with Season categories; unresolved Sports require review. Existing parent Dash facts may refresh.
+- Adds Select new to the import review and shows “Registration now open” during an open registration window.
+
+## 1.9.4
+
+- Adds opt-in discovery for new Learn to Skate and Learn to Play seasons under Programming → Monitoring.
+- Adds Preview Automatic Imports, review-only specialty handling and draft-only import of eligible classes and levels.
+- Sends a consolidated review email with protected links, duplicate suppression and retries for rejected mail.
+- Keeps existing per-season synchronization and cleanup independent.
+
+## 1.9.3
+
+- Catalog and offerings share remaining-occurrence checks. Learn to Skate, Adaptive and Homeschool summaries default to current and upcoming seasons. Other summaries keep the current-season default.
+- Level descriptions shared by sibling levels appear once with their level names in Learn to Skate and Homeschool catalogs. Unique text stays inside each Level.
+- Import preview handles weekday arrays, checks team times against Events and flags ambiguous times. Existing schedules change only on sync.
+- Corrects dashboard wording about opt-in daily synchronization.
+
 ## 1.9.2.10
 
 - Adds opt-in daily cleanup of ended Programs under Programming → Monitoring. Eligible Programs move to Draft after 30 days by default and the Activity Log records each change. Production Seasons are excluded.

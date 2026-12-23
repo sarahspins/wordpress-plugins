@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Ice & Field Programming
  * Description: Manage seasons, program groups, levels, classes, leagues, camps, clinics, and public registration displays for Ice & Field.
- * Version: 1.9.2.10
+ * Version: 1.9.5
  * Requires at least: 6.4
  * Requires PHP: 7.4
  * Requires Plugins: ice-field-dash-connector
@@ -13,7 +13,7 @@
 
 if (!defined('ABSPATH')) exit;
 
-define('IFPROG_VERSION', '1.9.2.10');
+define('IFPROG_VERSION', '1.9.5');
 define('IFPROG_DIR', plugin_dir_path(__FILE__));
 define('IFPROG_URL', plugin_dir_url(__FILE__));
 
@@ -30,7 +30,11 @@ require_once IFPROG_DIR . 'includes/class-ifprog-preview.php';
 require_once IFPROG_DIR . 'includes/class-ifprog-admin.php';
 require_once IFPROG_DIR . 'includes/class-ifprog-shortcodes.php';
 
+require_once IFPROG_DIR . 'includes/class-ifprog-auto-import.php';
+register_deactivation_hook(__FILE__, ['IFPROG_Auto_Import', 'clear']);
+
 function ifprog_boot() {
+    IFPROG_Auto_Import::init();
     IFPROG_Post_Types::init();
     IFPROG_Meta::init();
     IFPROG_Dash::init();

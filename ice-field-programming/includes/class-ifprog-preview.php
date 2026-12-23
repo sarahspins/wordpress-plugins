@@ -196,7 +196,7 @@ class IFPROG_Preview {
                     }
                 }
 
-                if (!$error && in_array($action, ['preview', 'import', 'check_season'], true)) {
+                if (!$error && in_array($action, ['preview', 'import', 'check_season', 'sync_missing'], true)) {
                     if (!$selected_season_id) {
                         $error = new WP_Error('ifprog_season_required', 'Choose a Dash Season to preview.');
                     } else {
@@ -231,6 +231,41 @@ class IFPROG_Preview {
                                         ],
                                     ]
                                 );
+                            } elseif ($action === 'sync_missing') {
+                                $existing_season_id = absint($preview['existing_season_id'] ?? 0);
+                                if (!$existing_season_id) {
+                                    $error = new WP_Error('ifprog_missing_requires_import', 'Import this Season first before syncing missing offerings.');
+                                } elseif (get_post_meta($existing_season_id, '_ifprog_is_production', true) === '1') {
+                                    $error = new WP_Error('ifprog_missing_production_unsupported', 'Use Sync for Production Seasons so the Production companion is updated.');
+                                } else {
+                                    $team_ids = [];
+                                    $level_ids = [];
+                                    $warnings = [];
+                                    foreach ((array) ($preview['rows'] ?? []) as $row) {
+                                        if (empty($row['eligible'])) continue;
+                                        $standalone = ($row['row_type'] ?? 'team') === 'level';
+                                        if ($standalone ? !empty($row['existing_level_id']) : !empty($row['existing_id'])) continue;
+                                        if (!self::row_sport_ids($row)) {
+                                            $warnings[] = $row['title'] . ': Sport needs review; use Sync to classify this offering.';
+                                            continue;
+                                        }
+                                        if ($standalone) $level_ids[] = absint($row['league_id'] ?? 0);
+                                        else $team_ids[] = absint($row['team_id'] ?? 0);
+                                    }
+                                    if (!$team_ids && !$level_ids) {
+                                        $action_notice = $warnings ? 'No missing offerings could be synced. ' . implode(' ', $warnings) : 'No missing eligible offerings were found.';
+                                    } else {
+                                        $sync_result = IFPROG_Sync::run($preview, $team_ids, false, false, $level_ids, [], [], [], false, false, true);
+                                        if (is_wp_error($sync_result)) {
+                                            $error = $sync_result;
+                                            $sync_result = null;
+                                        } else {
+                                            $sync_result['errors'] = array_merge($sync_result['errors'], $warnings);
+                                            $action_notice = 'Missing offerings were imported as drafts. Review them before publishing.';
+                                            $preview = null;
+                                        }
+                                    }
+                                }
                             } elseif ($action === 'import') {
                                 $team_ids = array_map(
                                     'absint',
@@ -393,7 +428,6 @@ class IFPROG_Preview {
             $online_signup = self::dash_truthy($team['online_signup'] ?? '');
             $level = sanitize_text_field((string) ($league['name'] ?? ''));
             $format = self::format($season_attrs, $league, $team);
-            $schedule = self::schedule($team);
             $team_start_date = self::date_only($team['start_date'] ?? '');
             $team_end_date = self::date_only($team['end_date'] ?? '');
             $event_starts = $events_by_team[$team_id] ?? [];
@@ -418,6 +452,7 @@ class IFPROG_Preview {
                 ? IFPROG_Dash::team_registration_url($team_id)
                 : '';
             $warnings = [];
+            $schedule = self::schedule($team, $event_starts, $warnings);
 
             if (!$is_active) $warnings[] = 'Inactive Team';
             if ($sport['slug'] === '') $warnings[] = 'Sport needs mapping';
@@ -891,7 +926,7 @@ class IFPROG_Preview {
             }
         }
         ?>
-        <article class="ifprog-discovery-row ifprog-discovery-row--<?php echo esc_attr($row['state']); ?>">
+        <article id="ifprog-dash-season-<?php echo esc_attr($row['dash_id']); ?>" class="ifprog-discovery-row ifprog-discovery-row--<?php echo esc_attr($row['state']); ?>">
             <div class="ifprog-discovery-select">
                 <?php if ($row['state'] !== 'excluded'): ?>
                     <input
@@ -969,6 +1004,16 @@ class IFPROG_Preview {
                     <?php if ($row['excluded_at']): ?><small>Excluded <?php echo esc_html(self::admin_datetime_label($row['excluded_at'])); ?></small><?php endif; ?>
                 <?php else: ?>
                     <?php if ($row['wp_id']): ?>
+                        <?php if (get_post_meta($row['wp_id'], '_ifprog_is_production', true) !== '1'): ?>
+                        <form method="post">
+                            <?php wp_nonce_field('ifprog_dash_preview', 'ifprog_preview_nonce'); ?>
+                            <input type="hidden" name="ifprog_dash_season_id" value="<?php echo esc_attr($row['dash_id']); ?>">
+                            <input type="hidden" name="ifprog_discovery_view" value="<?php echo esc_attr($view); ?>">
+                            <input type="hidden" name="ifprog_discovery_filter" value="<?php echo esc_attr($filter); ?>">
+                            <button class="button" type="submit" name="ifprog_preview_action" value="sync_missing">Sync missing</button>
+                        </form>
+                        <small>Creates missing offerings as drafts.</small>
+                        <?php endif; ?>
                         <form method="post">
                             <?php wp_nonce_field('ifprog_dash_preview', 'ifprog_preview_nonce'); ?>
                             <input type="hidden" name="ifprog_dash_season_id" value="<?php echo esc_attr($row['dash_id']); ?>">
@@ -1132,6 +1177,7 @@ class IFPROG_Preview {
                         <span data-ifprog-selection-count><?php echo esc_html($eligible); ?> of <?php echo esc_html($eligible); ?> selected</span>
                         <div>
                             <button class="button button-small" type="button" data-ifprog-select="all">Select all</button>
+                            <button class="button button-small" type="button" data-ifprog-select="new">Select new</button>
                             <button class="button button-small" type="button" data-ifprog-select="none">Deselect all</button>
                         </div>
                     </div>
@@ -1158,6 +1204,7 @@ class IFPROG_Preview {
                                                     type="checkbox"
                                                     name="<?php echo $standalone_level ? 'ifprog_level_ids[]' : 'ifprog_team_ids[]'; ?>"
                                                     value="<?php echo esc_attr($standalone_level ? $row['league_id'] : $row['team_id']); ?>"
+                                                    data-ifprog-new="<?php echo ($standalone_level ? empty($row['existing_level_id']) : empty($row['existing_id'])) ? '1' : '0'; ?>"
                                                     checked
                                                     aria-label="<?php echo esc_attr('Import ' . $row['title']); ?>"
                                                 >
@@ -1557,9 +1604,29 @@ class IFPROG_Preview {
         return '';
     }
 
-    private static function schedule($team) {
-        $start = IFPROG_Status::timestamp($team['start_date'] ?? '');
-        if (!$start) return '';
+    private static function schedule($team, $event_starts = [], &$warnings = []) {
+        $raw = trim((string) ($team['start_date'] ?? ''));
+        $start = IFPROG_Status::timestamp($raw);
+        $has_time = $start && preg_match('/[T ]\d{1,2}:\d{2}/', $raw);
+        $clock = $has_time ? wp_date('H:i', $start) : '';
+        $times = [];
+        $event_days = [];
+        foreach ($event_starts as $stamp) {
+            if ($stamp <= 0) continue;
+            $times[wp_date('H:i', $stamp)] = (int) $stamp;
+            $event_days[wp_date('N', $stamp)] = true;
+        }
+        $ambiguous = !$has_time || $clock === '00:00';
+        $unknown = false;
+        if ($ambiguous && count($times) === 1) {
+            $start = reset($times);
+            $warnings[] = 'Time verified from scheduled Events. Review the Team start time.';
+        } elseif ($ambiguous) {
+            $unknown = true;
+            $warnings[] = 'Missing or midnight Team time without consistent Event times. Verify schedule.';
+        } elseif ($times && (count($times) > 1 || !isset($times[$clock]))) {
+            $warnings[] = 'Event times differ from the Team time. Review the schedule before importing.';
+        }
 
         $day_map = [
             'su' => 'Sunday',
@@ -1570,12 +1637,18 @@ class IFPROG_Preview {
             'fr' => 'Friday',
             'sa' => 'Saturday',
         ];
-        preg_match_all('/su|mo|tu|we|th|fr|sa/', strtolower((string) ($team['days_of_week'] ?? '')), $matches);
+        $codes = (array) ($team['days_of_week'] ?? []);
+        preg_match_all('/su|mo|tu|we|th|fr|sa/', strtolower(implode(' ', $codes)), $matches);
         $days = array_values(array_unique(array_map(function($code) use ($day_map) {
             return $day_map[$code] ?? '';
         }, $matches[0] ?? [])));
         $days = array_values(array_filter($days));
-        if (!$days) $days[] = wp_date('l', $start);
+        if (!$days && $event_days) {
+            ksort($event_days);
+            foreach (array_keys($event_days) as $number) $days[] = array_values($day_map)[$number % 7];
+        }
+        if (!$days && $start) $days[] = array_values($day_map)[(int) wp_date('w', $start)];
+        if ($unknown) return ($days ? implode(' & ', $days) . ', ' : '') . (count($times) > 1 ? 'Times vary' : 'Time TBD');
 
         $label = implode(' & ', $days) . ', ' . wp_date(get_option('time_format'), $start);
         $length = absint($team['event_length'] ?? 0);
@@ -1696,7 +1769,8 @@ class IFPROG_Preview {
             if ($span_days >= (($class_count - 1) * 5) + 1) return 'week';
         }
 
-        preg_match_all('/su|mo|tu|we|th|fr|sa/', strtolower((string) ($team['days_of_week'] ?? '')), $matches);
+        $codes = (array) ($team['days_of_week'] ?? []);
+        preg_match_all('/su|mo|tu|we|th|fr|sa/', strtolower(implode(' ', $codes)), $matches);
         $scheduled_days = array_values(array_unique($matches[0] ?? []));
         if (count($scheduled_days) > 1) return 'day';
 
