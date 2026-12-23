@@ -1,12 +1,12 @@
 # Project Handoff
 
-## Release 1.4.1 preparation
+## Release 1.4.1
 
 - Sarah requested a WordPress-only 1.4.1 release containing Programming 1.9.5 and Rink Displays 2.8.36. Programming is based on Sarah's recovered 1.9.4 archive, including 1.9.3–1.9.4 features missing from the prior GitHub main. It adds the direct draft-first Sync missing action, Select new, and registration wording. Rink Displays adds the compact homepage schedule and its next-day preview.
 - The 1.9.5 and 2.8.36 release packages were compared file-for-file against the provided test builds. PHP 8.5 syntax and available PHP regression tests, homepage JavaScript tests, release ZIP integrity, and manifest checks passed. The separate Pi controller and updater changes are not included in this WordPress release.
-- GitHub release publication and host testing of Programming's direct sync still need confirmation. Do not assume the 1.9.2.11 test ZIP is safe: it predates the recovered 1.9.4 installation.
+- GitHub release 1.4.1 was published successfully from commit `e8fba82722b3755d4fd5cd9b288a82ac33ab1ed2`; its five component ZIPs and updater manifest are present. Host testing of Programming's direct sync still needs confirmation. Do not assume the 1.9.2.11 test ZIP is safe: it predates the recovered 1.9.4 installation.
 
-Last updated: December 7, 2026
+Last updated: December 23, 2026
 
 ## Active security incident — main website
 
@@ -19,17 +19,17 @@ Last updated: December 7, 2026
 
 ## Current published release
 
-GitHub release: `release-1.4`
+GitHub release: `release-1.4.1`
 
 | Component | Published version |
 | --- | ---: |
 | Dash Connector | 1.7.25 |
-| Programming | 1.9.2.10 |
+| Programming | 1.9.5 |
 | Productions | 3.7.1 |
-| Rink Displays | 2.8.32 |
+| Rink Displays | 2.8.36 |
 | Productions Theme | 1.6.8 |
 
-Release 1.4 packages Sarah's tested Programming 1.9.2.10 and Rink Displays 2.8.32 builds. Programming adds daily camp pricing and opt-in cleanup of ended Programs. Rink Displays adds the locked Public Skating calendar through at least 11 PM, uncropped TV banners, and the latest slideshow controls. Dash Connector, Productions, and Productions Theme retain their Release 1.3 versions. Display Cloud and Elementor Slide Scheduler remain separate from the suite updater.
+The preceding Release 1.4 packaged Sarah's tested Programming 1.9.2.10 and Rink Displays 2.8.32 builds. Programming adds daily camp pricing and opt-in cleanup of ended Programs. Rink Displays adds the locked Public Skating calendar through at least 11 PM, uncropped TV banners, and the latest slideshow controls. Dash Connector, Productions, and Productions Theme retain their Release 1.3 versions. Display Cloud and Elementor Slide Scheduler remain separate from the suite updater.
 
 ## Current state
 
